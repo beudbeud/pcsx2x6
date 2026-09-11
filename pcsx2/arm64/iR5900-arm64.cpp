@@ -3996,23 +3996,42 @@ StartRecomp:
 			// loads
 			else if ((_Opcode_ & 070) == 040 || (_Opcode_ & 076) == 032 || _Opcode_ == 067)
 			{
-				if (loads & 1 << _Rs_)
-				{
-					loads |= 1 << _Rt_;
-					continue;
-				}
-				else
+				// The base is a read unless it is itself fresh. The destination
+				// is fresh either way: a load's value never depends on the
+				// register's previous contents, only on memory (which the loop
+				// cannot modify, stores are rejected) and on the base (whose
+				// hazard is tracked through `reads`). The x86 tracker only
+				// trusted destinations loaded off a fresh base, which rejected
+				// the SDK's own poll loops -- `lw t7,(t5); andi t7,t7,STR`
+				// with t5 materialised before the loop (sceGsSyncPath).
+				if (!(loads & 1 << _Rs_))
 					reads |= 1 << _Rs_;
 				if (reads & 1 << _Rt_)
 				{
 					s_nBlockFF = false;
 					break;
 				}
+				loads |= 1 << _Rt_;
 			}
 			// mfc*, cfc*
 			else if ((_Opcode_ & 074) == 020 && _Rs_ < 4)
 			{
 				loads |= 1 << _Rt_;
+			}
+			// Forward conditional side exit folded into this superblock
+			// (SL-03 continuation site): a pure read of its operands. The
+			// loop is `while (STR && APATH)`-shaped -- an exit test in the
+			// middle, the back-edge at the end -- which is how sceGsSyncPath
+			// and its siblings are compiled. Its delay slot is scanned as a
+			// normal instruction (it executes on both arms).
+			else if (recSuperblockIsContSite(i))
+			{
+				if (!(loads & 1 << _Rs_))
+					reads |= 1 << _Rs_;
+				// BEQ/BNE compare two registers; REGIMM (BLTZ/BGEZ) and
+				// BLEZ/BGTZ carry the condition in rt, not a register.
+				if ((_Opcode_ == 4 || _Opcode_ == 5) && !(loads & 1 << _Rt_))
+					reads |= 1 << _Rt_;
 			}
 			else
 			{
