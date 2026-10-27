@@ -1937,12 +1937,17 @@ static bool recSuperblockLivenessBarrier(u32 addr)
 // delay-slot raiser tests + AluDelaySlotBranchSemanticsSurviveWithoutBracket.
 static bool delaySlotNeedsBranchBracket(u32 code, const R5900::OPCODE& op)
 {
-	if (op.flags & (IS_LOAD | IS_STORE | IS_MEMORY))
-		return true; // TLB-miss / MMIO-fallback raisers
 	if (op.flags & IS_BRANCH)
 		return true; // SYSCALL + branch-in-delay-slot interpreter fallback
 	if (!op.recompile)
 		return true; // conservative: interpreter fallback may raise
+	if (op.flags & (IS_LOAD | IS_STORE | IS_MEMORY))
+	{
+		// Same test every memory emitter makes for its own access (pc is the
+		// delay slot's here; it advances after the slot compiles).
+		const bool fastmem = CHECK_FASTMEM && !vtlb_IsFaultingPC(pc);
+		return !fastmem; // softmem keeps the staged TLB-miss divert's seam
+	}
 	const u32 primary = code >> 26;
 	if (primary == 0x00)
 	{
