@@ -16,8 +16,6 @@
 #include "DEV9/ACUART.h"
 #include "DEV9/ACCardReader.h"
 #include "IopHw.h"
-#include "IopThread/SharedWord.h"
-#include "IopThread/OwnerAsserts.h"
 
 uptr *psxMemWLUT = nullptr;
 const uptr *psxMemRLUT = nullptr;
@@ -106,6 +104,7 @@ void iopMemReset()
 }
 
 #include "IopThread/SharedWord.h"
+#include "IopThread/OwnerAsserts.h"
 
 // ---- The SBUS registers, IOP side ---------------------------------------------------------------
 // The IOP's 0x1D000000 window onto the words the EE reaches at 0x1000F200. The words are the EE's, in
@@ -347,6 +346,7 @@ u32 iopMemRead32(u32 mem)
 
 void iopMemWrite8(u32 mem, u8 value)
 {
+	IOP_SIDE_ASSERT();
 	mem &= 0x1fffffff;
 	u32 t = mem >> 16;
 
@@ -420,6 +420,7 @@ void iopMemWrite8(u32 mem, u8 value)
 
 void iopMemWrite16(u32 mem, u16 value)
 {
+	IOP_SIDE_ASSERT();
 	mem &= 0x1fffffff;
 	u32 t = mem >> 16;
 
@@ -503,6 +504,7 @@ void iopMemWrite16(u32 mem, u16 value)
 
 void iopMemWrite32(u32 mem, u32 value)
 {
+	IOP_SIDE_ASSERT();
 	mem &= 0x1fffffff;
 	u32 t = mem >> 16;
 
@@ -696,21 +698,18 @@ bool IOPMemoryInterface::ReadBytes(u32 address, void* dest, u32 size)
 
 bool IOPMemoryInterface::Write8(u32 address, u8 value)
 {
-	IOP_SIDE_ASSERT();
 	iopMemWrite8(address, value);
 	return true;
 }
 
 bool IOPMemoryInterface::Write16(u32 address, u16 value)
 {
-	IOP_SIDE_ASSERT();
 	iopMemWrite16(address, value);
 	return true;
 }
 
 bool IOPMemoryInterface::Write32(u32 address, u32 value)
 {
-	IOP_SIDE_ASSERT();
 	iopMemWrite32(address, value);
 	return true;
 }
@@ -727,7 +726,6 @@ bool IOPMemoryInterface::Write128(u32 address, u128 value)
 
 bool IOPMemoryInterface::WriteBytes(u32 address, void* src, u32 size)
 {
-	IOP_SIDE_ASSERT();
 	return iopMemSafeWriteBytes(address, src, size);
 }
 
