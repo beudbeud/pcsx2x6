@@ -82,7 +82,7 @@ asm(
 	stp d12, d13, [x0, #144]
 	stp d14, d15, [x0, #160]
 	mov w0, wzr
-	br x30
+	ret
 )"
 ".balign 16\n"
 "\t" PREFIX "fastjmp_jmp:" R"(
@@ -99,8 +99,10 @@ asm(
 	ldp d12, d13, [x0, #144]
 	ldp d14, d15, [x0, #160]
 	mov w0, w1
-	br x30
+	ret
 )");
+
+static_assert(fastjmp_buf::BUF_SIZE >= 176, "fastjmp_set stores up to byte 176");
 
 #endif
 
