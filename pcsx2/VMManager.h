@@ -74,7 +74,14 @@ namespace VMManager
 	static constexpr s32 NUM_SAVE_STATE_SLOTS = 10;
 
 	/// The stack size to use for threads running recompilers
+#ifdef ARCH_ARM64
+	// µVU likes recursion, and a level of the ARM64 block compile takes about 2.9 KB of stack:
+	// 2 MB hold some 700 levels, which Garfield, Cabela's or Brothers in Arms pass in their first
+	// seconds (MTVU stack overflow). Address space only: untouched pages are never committed.
+	static constexpr std::size_t EMU_THREAD_STACK_SIZE = 16 * 1024 * 1024;
+#else
 	static constexpr std::size_t EMU_THREAD_STACK_SIZE = 2 * 1024 * 1024; // µVU likes recursion
+#endif
 
 	/// Makes sure that AVX2 is available if we were compiled with it.
 	bool PerformEarlyHardwareChecks(const char** error);
