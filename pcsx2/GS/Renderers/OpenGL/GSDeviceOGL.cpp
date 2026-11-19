@@ -2062,6 +2062,17 @@ void GSDeviceOGL::CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, attachment, GL_TEXTURE_2D, sid, 0);
 		glReadBuffer(draw_in_depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
 
+		// V3D: a copy that fills its destination from the same origin is the one case Mesa's
+		// v3d_tlb_blit_fast takes, straight from the job still drawing into the source, and what
+		// lands in the destination is wrong (Disney-Pixar Up: dialogs missing, then a black screen;
+		// right with V3D_DEBUG=always_flush). Submitting the pending jobs first sends that copy down
+		// the ordinary blit paths. The copy needs the source's job submitted anyway.
+		if (m_features.cpu_copy_image && destX == 0 && destY == 0 && r.x == 0 && r.y == 0 &&
+			r.width() == dTex->GetWidth() && r.height() == dTex->GetHeight())
+		{
+			glFlush();
+		}
+
 		// Do copy.
 		glCopyTextureSubImage2D(did, 0, destX, destY, r.x, r.y, r.width(), r.height());
 
