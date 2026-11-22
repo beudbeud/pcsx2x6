@@ -117,7 +117,9 @@ _vifT void vifTransferLoop(u32* &data) {
 		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
-		if (ret == 0 && !vifX.vifstalled.enabled) [[unlikely]]
+		// A code that waits keeps its cmd, to be run again. A code that ended with no word taken (an
+		// UNPACK of no data) has cleared it: the loop goes on to the next code by itself.
+		if (ret == 0 && vifX.cmd && !vifX.vifstalled.enabled) [[unlikely]]
 		{
 			if (!vifWaitWithoutDma<idx>(data))
 				break;
