@@ -509,6 +509,14 @@ struct microRange
 	s32 end;
 };
 
+// One micro-memory word compared through a mask: `addr` in bytes, `kept` the
+// bits the compiled code depends on.
+struct microKeptBits
+{
+	u32 addr;
+	u32 kept;
+};
+
 #define mProgSize (0x4000 / 4)
 struct microProgram
 {
@@ -562,6 +570,13 @@ struct microProgram
 	// its first region).
 	u64 vuAotBornAt;
 	u64 vuAotBornCycle;
+
+	// Words left out of `ranges` because part of them is read at run time (the
+	// lower-op immediates under the IbitHack gamefix). The rest of each word is
+	// compiled in, so mVUcmpProg compares the bits in `kept` against `data`, and
+	// mVUclear treats a write to the word like a write to a range. Null for a
+	// program with none.
+	std::vector<microKeptBits>* keptBits;
 };
 
 typedef std::deque<microProgram*> microProgramList;
