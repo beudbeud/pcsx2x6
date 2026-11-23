@@ -245,7 +245,7 @@
 //       chunks keeps its short form. Payload format version 2. (The
 //       vu-progcache-aslr branch numbered this 40, from master's count; the
 //       vu-aot branch was at 62 when the two met.)
-static constexpr u32 kMvuCompilerAbiVersion = 64;
+static constexpr u32 kMvuCompilerAbiVersion = 65;
 
 // Hash/equality functors for XXH128_hash_t — let std::unordered_map<XXH128_hash_t, …>
 // work without a wrapping struct. low64 already carries the well-mixed half of
