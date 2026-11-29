@@ -342,7 +342,6 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	// as the GS thread does for the next packet after serving one (s_read_fifo_served). Sleeping on
 	// both sides turned every read into two kernel wake-ups. Bounded and learnt (ReadSpinLearner).
 	SetEvent();
-	const u64 wait_begin = EECycleRateSampler::BeginWait();
 	if (s_ee_read_spin.ShouldSpin())
 	{
 		const u64 spin_begin = GetCPUTicks();
@@ -354,7 +353,6 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	{
 		pxFailRel("MTGS Thread Died");
 	}
-	EECycleRateSampler::EndGSWait(wait_begin);
 }
 
 union PacketTagType
