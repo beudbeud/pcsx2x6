@@ -30,6 +30,34 @@ void vif1Reset()
 	resetNewVif(1);
 }
 
+// Under MTVU, UNPACK runs on the VU1 thread, and in modes 2 and 3 it advances the row registers
+// in that thread's copy of VIF1 only. This brings vif1's rows up to date.
+static void vif1RowsFromVU1Thread()
+{
+	if (!THREAD_VU1)
+		return;
+	vu1Thread.WaitVU();
+	vif1.MaskRow = vu1Thread.vif.MaskRow;
+}
+
+void vif1MtvuChanged(bool was_mtvu)
+{
+	if (was_mtvu == THREAD_VU1)
+		return;
+	if (THREAD_VU1)
+	{
+		// The ring orders this before the first unpack on the VU1 thread.
+		vu1Thread.WriteRow(vif1);
+	}
+	else
+	{
+		vu1Thread.WaitVU();
+		vif1.MaskRow = vu1Thread.vif.MaskRow;
+		// Without MTVU nothing else takes in the VU thread's program ends.
+		vu1Thread.ReadVU1Ends();
+	}
+}
+
 bool SaveStateBase::vif0Freeze()
 {
 	if (!FreezeTag("VIF0dma"))
@@ -52,6 +80,9 @@ bool SaveStateBase::vif1Freeze()
 
 	Freeze(g_vif1Cycles);
 
+	// Load puts vif1's rows back on the VU1 thread (mtvuFreeze), so save has to take them from there.
+	if (IsSaving())
+		vif1RowsFromVU1Thread();
 	Freeze(vif1);
 
 	Freeze(nVif[1].bSize);

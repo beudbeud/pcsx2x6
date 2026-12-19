@@ -3427,6 +3427,7 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	// is needed here.
 	Internal::ClearCPUExecutionCaches();
 	memBindConditionalHandlers();
+	vif1MtvuChanged(old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread);
 
 	if (EmuConfig.Cpu.Recompiler.EnableFastmem != old_config.Cpu.Recompiler.EnableFastmem)
 		vtlb_ResetFastmem();

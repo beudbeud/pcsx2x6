@@ -73,7 +73,13 @@ namespace MTGS
 	// These vars maintain instance data for sending Data Packets.
 	// Only one data packet can be constructed and uploaded at a time.
 	// EE-private packet state: keep it off the s_WritePos line the GS thread polls.
-	alignas(__cachelinesize) static u32 s_packet_startpos; // size of the packet (data only, ie. not including the 16 byte command!)
+	// EE-side stale copy of s_ReadPos. The GS thread rewrites s_ReadPos at
+	// every packet it retires, so loading it in GenericStall made every packet
+	// sent a cross-core miss. The reader never passes the writer, so a stale
+	// value only under-estimates the free room: GenericStall tests it first
+	// and reloads the real one when it does not prove enough space.
+	alignas(__cachelinesize) static unsigned int s_CachedReadPos;
+	static u32 s_packet_startpos; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_size; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_writepos; // index of the data location in the ringbuffer.
 
@@ -213,6 +219,7 @@ void MTGS::ResetGS(bool hardware_reset)
 	if (hardware_reset)
 	{
 		s_ReadPos = s_WritePos.load();
+		s_CachedReadPos = s_ReadPos.load();
 		s_QueuedFrameCount = 0;
 		s_VsyncSignalListener = 0;
 	}
@@ -691,6 +698,7 @@ void MTGS::MainLoop()
 
 	// Unblock any threads in WaitGS in case MTGS gets cancelled while still processing work
 	s_ReadPos.store(s_WritePos.load(std::memory_order_acquire), std::memory_order_relaxed);
+	s_CachedReadPos = s_ReadPos.load(std::memory_order_relaxed);
 	s_sem_event.Kill();
 }
 
@@ -797,15 +805,6 @@ void MTGS::GenericStall(uint size)
 	// except for calls to RingbufferRestert() -- handled below.
 	const uint writepos = s_WritePos.load(std::memory_order_relaxed);
 
-	// Stall diagnostic: log if ring buffer is nearly full (may block the EE).
-	{
-		const uint readpos = s_ReadPos.load(std::memory_order_acquire);
-		const uint freeroom = (writepos < readpos) ? (readpos - writepos) : (RingBufferSize - (writepos - readpos));
-		static u32 s_stall_log_count = 0;
-		if (freeroom <= size && (++s_stall_log_count <= 5 || (s_stall_log_count % 20) == 0))
-			Console.WriteLn("MTGS: GenericStall #%u: ring full (write=%u read=%u free=%u need=%u)", s_stall_log_count, writepos, readpos, freeroom, size);
-	}
-
 	// Sanity checks! (within the confines of our ringbuffer please!)
 	pxAssert(size < RingBufferSize);
 	pxAssert(writepos < RingBufferSize);
@@ -815,7 +814,7 @@ void MTGS::GenericStall(uint size)
 	// But if not then we need to make sure the readpos is outside the scope of
 	// the block about to be written (writepos + size)
 
-	uint readpos = s_ReadPos.load(std::memory_order_acquire);
+	uint readpos = s_CachedReadPos;
 	uint freeroom;
 
 	if (writepos < readpos)
@@ -825,6 +824,19 @@ void MTGS::GenericStall(uint size)
 
 	if (freeroom <= size)
 	{
+		readpos = s_CachedReadPos = s_ReadPos.load(std::memory_order_acquire);
+		if (writepos < readpos)
+			freeroom = readpos - writepos;
+		else
+			freeroom = RingBufferSize - (writepos - readpos);
+	}
+
+	if (freeroom <= size)
+	{
+		static u32 s_stall_log_count = 0;
+		if (++s_stall_log_count <= 5 || (s_stall_log_count % 20) == 0)
+			Console.WriteLn("MTGS: GenericStall #%u: ring full (write=%u read=%u free=%u need=%u)", s_stall_log_count, writepos, readpos, freeroom, size);
+
 		// writepos will overlap readpos if we commit the data, so we need to wait until
 		// readpos is out past the end of the future write pos, or until it wraps around
 		// (in which case writepos will be >= readpos).
@@ -885,6 +897,8 @@ void MTGS::GenericStall(uint size)
 					break;
 			}
 		}
+
+		s_CachedReadPos = readpos;
 	}
 }
 
