@@ -175,6 +175,7 @@ static bool recTrySuperblockContinueEQ(bool is_bne)
 		if (taken)
 			return false; // resolved-taken: terminal — the const path emits it
 		recompileNextInstruction(true, false); // resolved fallthrough: no exit
+		recSuperblockSegmentEnd();
 		return true;
 	}
 
@@ -183,6 +184,7 @@ static bool recTrySuperblockContinueEQ(bool is_bne)
 		if (!is_bne)
 			return false; // BEQ rs==rt: always taken (scanner excludes; defensive)
 		recompileNextInstruction(true, false); // BNE rs==rt: never taken
+		recSuperblockSegmentEnd();
 		return true;
 	}
 
@@ -224,6 +226,7 @@ static bool recTrySuperblockContinueEQ(bool is_bne)
 		recompileNextInstruction(true, false);
 	else
 		g_pCurInstInfo++; // swapped: skip the hoisted slot's EEINST (see Single)
+	recSuperblockSegmentEnd();
 	return true;
 }
 
@@ -247,6 +250,7 @@ static bool recTrySuperblockContinueSingle(a64::Condition taken_cond)
 		if (taken)
 			return false; // resolved-taken: terminal — the const path emits it
 		recompileNextInstruction(true, false); // resolved fallthrough: no exit
+		recSuperblockSegmentEnd();
 		return true;
 	}
 
@@ -278,6 +282,7 @@ static bool recTrySuperblockContinueSingle(a64::Condition taken_cond)
 		// UYA fall-through-the-floor bug, SL-07).
 		g_pCurInstInfo++;
 	}
+	recSuperblockSegmentEnd();
 	return true;
 }
 

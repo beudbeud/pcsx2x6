@@ -685,6 +685,7 @@ void LoadBranchState();
 // emits the normal flush + event-check + linked-B tail.
 bool recSuperblockIsContSite(u32 branch_pc);
 vixl::aarch64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot);
+void recSuperblockSegmentEnd();
 
 void recompileNextInstruction(bool delayslot, bool swapped_delay_slot);
 

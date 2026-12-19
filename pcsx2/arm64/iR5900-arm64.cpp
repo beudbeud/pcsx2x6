@@ -1761,9 +1761,12 @@ struct SuperblockSideExit
 	u32 branchTo;
 	u32 dsPc;
 	bool needDs;
+	bool event; // the mainline's event test at a site: leaves to the event dispatcher, cycles already charged
 	BranchCompileState state;
 };
-static SuperblockSideExit s_sideExits[kMaxContSites];
+// One side exit per site, and the exit of its event test beside it (recSuperblockSegmentEnd).
+static constexpr int kMaxSideExits = kMaxContSites * 2;
+static SuperblockSideExit s_sideExits[kMaxSideExits];
 static int s_numSideExits = 0;
 
 bool recSuperblockIsContSite(u32 branch_pc)
@@ -1781,12 +1784,13 @@ bool recSuperblockIsContSite(u32 branch_pc)
 // delay slot here.
 a64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot)
 {
-	pxAssert(s_numSideExits < kMaxContSites);
+	pxAssert(s_numSideExits < kMaxSideExits);
 	SuperblockSideExit& x = s_sideExits[s_numSideExits++];
 	x.label = std::make_unique<a64::Label>();
 	x.branchTo = branch_target;
 	x.dsPc = pc;
 	x.needDs = need_delay_slot;
+	x.event = false;
 	x.state.capture();
 #ifdef PCSX2_RECOMPILER_TESTS
 	s_curBlockContSites.push_back(pc - 4); // pc is the delay slot; the site is its branch
@@ -1794,11 +1798,46 @@ a64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot)
 	return x.label.get();
 }
 
+// The mainline has passed a continuation site and its delay slot. The block PCSX2 compiles ends here:
+// it charges its cycles and tests for an event. A superblock that only tests where it ends takes an
+// interrupt later than the block by block order the game was written against (UFC Sudden Impact stops
+// on its loading bar). So the mainline charges the segment and tests here, and leaves only when an
+// event is due: a cold exit to the event dispatcher, the rest of the superblock compiled again from
+// the fallthrough as a block of its own.
+//
+// The segment charges what PCSX2's block charges: the fraction of a cycle it leaves is dropped as the
+// end of that block drops it, and not carried to the next charge.
+//
+// PCSX2_EE_SB_EVENT=0: no test at the sites, the events where the superblock ends (bench).
+void recSuperblockSegmentEnd()
+{
+	static const bool s_event = [] {
+		const char* e = std::getenv("PCSX2_EE_SB_EVENT");
+		return !(e && *e == '0');
+	}();
+	if (!s_event || s_numSideExits >= kMaxSideExits)
+		return;
+
+	_eeFlushAllDirty();
+	const u32 cycles = scaleblockcycles_clear();
+	armAsm->Adds(RECCYCLE, RECCYCLE, cycles);
+	s_nBlockCycles = 0;
+
+	SuperblockSideExit& x = s_sideExits[s_numSideExits++];
+	x.label = std::make_unique<a64::Label>();
+	x.branchTo = pc; // the fallthrough: pc is past the delay slot here
+	x.dsPc = pc;
+	x.needDs = false;
+	x.event = true;
+	x.state.capture();
+	armAsm->B(x.label.get(), a64::ge);
+}
+
 // SL-10: the in-block footprint of a side exit is one island — a single far B
 // (imm26, ±128MB reaches the cold arena) that the site's short-range
 // conditional (Tbz ±32KB / B.cond ±1MB) can target. Bound after the tail,
 // patched toward the outlined exit body once the cold session has emitted it.
-static u8* s_sideExitIslands[kMaxContSites];
+static u8* s_sideExitIslands[kMaxSideExits];
 
 // Emit the per-exit islands after the block tail (still inside the hot
 // emission session — they are part of the block and count in x86size).
@@ -1870,7 +1909,7 @@ static void recEmitColdSideExits()
 	if (n == 0)
 		return;
 
-	const u8* coldStart[kMaxContSites];
+	const u8* coldStart[kMaxSideExits];
 
 	armSetAsmPtr(s_coldPtr, s_coldPtrEnd - s_coldPtr + _64kb, &s_eeConstantPool);
 	armStartBlock();
@@ -1880,6 +1919,16 @@ static void recEmitColdSideExits()
 		coldStart[k] = armGetCurrentCodePointer();
 		x.state.restore();
 		g_branch = 0;
+		if (x.event)
+		{
+			// The mainline charged the segment and found an event due.
+			iFlushCall(FLUSH_EVERYTHING);
+			armAsm->Mov(RWSCRATCH, x.branchTo);
+			armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+			armEmitJmp(DispatcherEvent);
+			x.label.reset();
+			continue;
+		}
 		if (x.needDs)
 		{
 			pc = x.dsPc;
@@ -4325,8 +4374,11 @@ StartRecomp:
 				Console.Error("EE ARM64: Block end mismatch! startpc=0x%08X pc=0x%08X s_nEndBlock=0x%08X", startpc, pc, s_nEndBlock);
 			pxAssert(pc == s_nEndBlock);
 
+			// A superblock is not a short block, however few instructions it has: each of its
+			// continuation sites is a conditional branch that would have ended a block with an
+			// event test, and the fall-through took none (the SDK's DI() is that shape).
 			const int numinsts = (pc - startpc) / 4;
-			if (numinsts > 6)
+			if (numinsts > 6 || s_numContSites > 0)
 			{
 				SetBranchImm(pc);
 			}
