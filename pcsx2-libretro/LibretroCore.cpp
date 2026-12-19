@@ -666,7 +666,7 @@ void LibretroHost::RegisterCoreOptions()
 			"MTVU...) on top of the options below. Disable to run every game with the options as set "
 			"here. The correctness entries (clamp modes, game fixes, GS fixes) apply either way.",
 			nullptr, "performance",
-			{{"enabled", "Enabled (Default)"}, {"disabled", nullptr}, {nullptr, nullptr}}, "enabled"},
+			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
 		{"pcsx2_vu_aot", "VU1 Ahead-of-Time Compiler", nullptr,
 			"ARMSX2 vu-aot: VU1 programs that run often enough are recompiled whole, above microVU, "
 			"which stays the fallback at every block boundary. Compiles on a background thread and "
@@ -889,7 +889,7 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	s_settings_interface.SetBoolValue("SPU2/Output", "ThreadedMixing",
 		std::strcmp(get_option("pcsx2_spu2_thread", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
-		std::strcmp(get_option("pcsx2_gamedb_perf", "enabled"), "enabled") == 0);
+		std::strcmp(get_option("pcsx2_gamedb_perf", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot",
 		std::strcmp(get_option("pcsx2_vu_aot", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "fpuGuardedAddSub",
