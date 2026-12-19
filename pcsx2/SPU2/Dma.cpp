@@ -5,6 +5,7 @@
 #include "SPU2/Debug.h"
 #include "SPU2/Dma.h"
 #include "SPU2/spu2.h"
+#include "SPU2/spu2thread.h"
 #include "R3000A.h"
 #include "IopHw.h"
 #include "Config.h"
@@ -153,7 +154,7 @@ void V_Core::StartADMAWrite(u16* pMem, u32 sz)
 {
 	int size = sz;
 
-	TimeUpdate(psxRegs.cycle);
+	TimeUpdate(SPU2Thread::Now());
 
 	if (SPU2::MsgAutoDMA())
 	{
@@ -167,7 +168,7 @@ void V_Core::StartADMAWrite(u16* pMem, u32 sz)
 	{
 		ActiveTSA = 0x2000 + (Index << 10);
 		DMAICounter = size * CYCLES_PER_WORD;
-		LastClock = psxRegs.cycle;
+		LastClock = SPU2Thread::Now();
 	}
 	else if (size >= 256)
 	{
@@ -195,7 +196,7 @@ void V_Core::StartADMAWrite(u16* pMem, u32 sz)
 			SPU2::ConLog("ADMA%c Error Size of %x too small\n", GetDmaIndexChar(), size);
 		InputDataLeft = 0;
 		DMAICounter = size * CYCLES_PER_WORD;
-		LastClock = psxRegs.cycle;
+		LastClock = SPU2Thread::Now();
 	}
 }
 
@@ -221,12 +222,12 @@ void V_Core::PlainDMAWrite(u16* pMem, u32 size)
 			Index ? '7' : '4', ReadSize, ActiveTSA, TSA, size);
 	}
 
-	TimeUpdate(psxRegs.cycle);
+	TimeUpdate(SPU2Thread::Now());
 
 	ReadSize = size;
 	IsDMARead = false;
 	DMAICounter = 0;
-	LastClock = psxRegs.cycle;
+	LastClock = SPU2Thread::Now();
 	Regs.STATX &= ~0x80;
 	Regs.STATX |= 0x400;
 	TADR = MADR + (size << 1);
@@ -455,13 +456,13 @@ void V_Core::FinishDMAread()
 
 void V_Core::DoDMAread(u16* pMem, u32 size)
 {
-	TimeUpdate(psxRegs.cycle);
+	TimeUpdate(SPU2Thread::Now());
 
 	DMARPtr = pMem;
 	ActiveTSA = TSA & 0xfffff;
 	ReadSize = size;
 	IsDMARead = true;
-	LastClock = psxRegs.cycle;
+	LastClock = SPU2Thread::Now();
 	DMAICounter = (std::min(ReadSize, (u32)0x100) * CYCLES_PER_WORD);
 	Regs.STATX &= ~0x80;
 	Regs.STATX |= 0x400;
@@ -487,7 +488,7 @@ void V_Core::DoDMAwrite(u16* pMem, u32 size)
 		Regs.STATX &= ~0x80;
 		//Regs.ATTR |= 0x30;
 		DMAICounter = 1 * CYCLES_PER_WORD;
-		LastClock = psxRegs.cycle;
+		LastClock = SPU2Thread::Now();
 		return;
 	}
 

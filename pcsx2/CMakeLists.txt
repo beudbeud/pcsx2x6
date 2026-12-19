@@ -281,6 +281,7 @@ set(pcsx2SPU2Sources
 	SPU2/Reverb.cpp
 	SPU2/spu2freeze.cpp
 	SPU2/spu2sys.cpp
+	SPU2/spu2thread.cpp
 	SPU2/Wavedump_wav.cpp
 )
 
@@ -296,6 +297,7 @@ set(pcsx2SPU2Headers
 	SPU2/Dma.h
 	SPU2/interpolate_table.h
 	SPU2/spu2.h
+	SPU2/spu2thread.h
 	SPU2/regs.h
 	SPU2/spdif.h
 )

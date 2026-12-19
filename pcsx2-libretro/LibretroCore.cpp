@@ -682,6 +682,12 @@ void LibretroHost::RegisterCoreOptions()
 			nullptr, "performance",
 			{{"disabled", "Disabled (Default)"}, {"lockstep", "Lockstep"}, {"threaded", "Threaded"}, {nullptr, nullptr}},
 			"disabled"},
+		{"pcsx2_spu2_thread", "SPU2 Mixing Thread (restart)", nullptr,
+			"Mixes the sound on its own thread instead of inside the EE's event test, with the same "
+			"samples. Sound interrupts and DMA completions reach the IOP slightly later. Needs a "
+			"spare core.",
+			nullptr, "performance",
+			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
 		{"pcsx2_fast_cdvd", "Fast CDVD", nullptr,
 			"Removes the emulated DVD seek/read delays. Shortens loads and menu/character-select "
 			"asset streaming; a few titles depend on real disc timing (leave disabled if a game "
@@ -880,6 +886,8 @@ void LibretroHost::ReadCoreOptions(bool startup)
 		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThread", std::strcmp(iop, "disabled") != 0);
 		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThreadLockstep", std::strcmp(iop, "lockstep") == 0);
 	}
+	s_settings_interface.SetBoolValue("SPU2", "ThreadedMixing",
+		std::strcmp(get_option("pcsx2_spu2_thread", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
 		std::strcmp(get_option("pcsx2_gamedb_perf", "enabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot",
