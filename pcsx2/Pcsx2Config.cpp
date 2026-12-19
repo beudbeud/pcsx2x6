@@ -328,6 +328,7 @@ static constexpr const char* s_speed_hack_names[] = {
 	"iopThread",
 	"eeCycleSkip",
 	"vuAot",
+	"spu2Thread",
 };
 
 const char* Pcsx2Config::SpeedhackOptions::GetSpeedHackName(SpeedHack id)
@@ -373,6 +374,8 @@ void Pcsx2Config::SpeedhackOptions::Set(SpeedHack id, int value)
 			break;
 		case SpeedHack::VUAot:
 			break; // lives in Cpu.Recompiler; GameEntry::applyGameFixes sets it
+		case SpeedHack::SPU2Thread:
+			break; // lives in SPU2; same
 			jNO_DEFAULT
 	}
 }
@@ -1333,6 +1336,7 @@ void Pcsx2Config::SPU2Options::LoadSave(SettingsWrapper& wrap)
 		SettingsWrapEntry(FastForwardVolume);
 		SettingsWrapEntry(OutputMuted);
 		SettingsWrapEntry(LightweightMode);
+		SettingsWrapEntry(ThreadedMixing);
 		SettingsWrapParsedEnum(Backend, "Backend", &AudioStream::ParseBackendName, &AudioStream::GetBackendName);
 		SettingsWrapParsedEnum(SyncMode, "SyncMode", &ParseSyncMode, &GetSyncModeName);
 		SettingsWrapEntry(DriverName);
@@ -1353,6 +1357,7 @@ bool Pcsx2Config::SPU2Options::operator==(const SPU2Options& right) const
 		   OpEqu(FastForwardVolume) &&
 		   OpEqu(OutputMuted) &&
 		   OpEqu(LightweightMode) &&
+		   OpEqu(ThreadedMixing) &&
 		   OpEqu(Backend) &&
 		   OpEqu(SyncMode) &&
 		   OpEqu(StreamParameters) &&

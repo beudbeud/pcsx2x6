@@ -367,6 +367,11 @@
               "minimum": 0,
               "maximum": 1
             },
+            "spu2Thread": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1
+            },
             "mtvu": {
               "type": "integer",
               "minimum": 0,

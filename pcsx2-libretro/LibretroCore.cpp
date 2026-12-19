@@ -682,7 +682,7 @@ void LibretroHost::RegisterCoreOptions()
 			nullptr, "performance",
 			{{"disabled", "Disabled (Default)"}, {"lockstep", "Lockstep"}, {"threaded", "Threaded"}, {nullptr, nullptr}},
 			"disabled"},
-		{"pcsx2_spu2_thread", "SPU2 Mixing Thread (restart)", nullptr,
+		{"pcsx2_spu2_thread", "SPU2 Mixing Thread", nullptr,
 			"Mixes the sound on its own thread instead of inside the EE's event test, with the same "
 			"samples. Sound interrupts and DMA completions reach the IOP slightly later. Needs a "
 			"spare core.",
@@ -886,7 +886,7 @@ void LibretroHost::ReadCoreOptions(bool startup)
 		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThread", std::strcmp(iop, "disabled") != 0);
 		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThreadLockstep", std::strcmp(iop, "lockstep") == 0);
 	}
-	s_settings_interface.SetBoolValue("SPU2", "ThreadedMixing",
+	s_settings_interface.SetBoolValue("SPU2/Output", "ThreadedMixing",
 		std::strcmp(get_option("pcsx2_spu2_thread", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
 		std::strcmp(get_option("pcsx2_gamedb_perf", "enabled"), "enabled") == 0);

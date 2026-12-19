@@ -562,6 +562,12 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(Pcsx2Config& config, bool app
 			Console.WriteLn("GameDB: Setting EnableVUAot to %d", it.second);
 			continue;
 		}
+		if (it.first == SpeedHack::SPU2Thread)
+		{
+			config.SPU2.ThreadedMixing = (it.second != 0);
+			Console.WriteLn("GameDB: Setting SPU2 ThreadedMixing to %d", it.second);
+			continue;
+		}
 		// Legacy note - speedhacks are setup in the GameDB as integer values, but
 		// are effectively booleans like the gamefixes
 		config.Speedhacks.Set(it.first, it.second);

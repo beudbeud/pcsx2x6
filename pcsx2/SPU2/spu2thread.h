@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 //
-// SPU2 mixing worker (SPU2/ThreadedMixing, off by default).
+// SPU2 mixing worker (SPU2/Output ThreadedMixing, off by default; GameDB speedHacks spu2Thread).
 //
 // The whole SPU2 timeline -- voice mixing, reverb, DMA state machine, SPU
 // memory -- moves to one worker thread. The IOP side (EE thread) no longer
@@ -25,8 +25,8 @@ namespace SPU2Thread
 	bool Enabled();
 	bool OnWorker(); // true when called from the worker thread
 
-	void Start(); // SPU2::Open, after InternalReset
-	void Stop();  // SPU2::Close
+	void Start(); // SPU2::Open, after InternalReset, and when the setting changes
+	void Stop();  // SPU2::Close, and when the setting changes
 
 	// Wait for every queued command to be executed and the worker to be idle.
 	// Also delivers the pending IOP-side callbacks.

@@ -406,6 +406,12 @@ void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 	const Pcsx2Config::SPU2Options& opts = EmuConfig.SPU2;
 	const Pcsx2Config::SPU2Options& old_opts = old_config.SPU2;
 
+	if (opts.ThreadedMixing != old_opts.ThreadedMixing)
+	{
+		SPU2Thread::Stop();
+		SPU2Thread::Start();
+	}
+
 	// No need to reinit for volume change.
 	if (opts.OutputMuted != old_opts.OutputMuted)
 		SPU2::SetOutputMuted(opts.OutputMuted);

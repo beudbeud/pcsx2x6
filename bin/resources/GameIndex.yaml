@@ -272,8 +272,9 @@ NM00031:
     alignSprite: 1 # Fixes vertical lines.
     nativeScaling: 2 # Fixes misaligned bloom.
   speedHacks:
-    eeCycleSkip: 2 # Measured 2026-08: 60fps flat on the attract, 41->59 in heavy combat (EE-bound).
+    eeCycleSkip: 1 # 60fps on the Pi 5 with spu2Thread (2026-12-19); 2 was needed before.
     vuAot: 1 # Measured 2026-10-27: +3 to +5 fps in combat (54.8 vs 50.5).
+    spu2Thread: 1
 NM00032:
   name: Time Crisis 4
   region: System SUPER256

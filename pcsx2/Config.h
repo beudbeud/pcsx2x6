@@ -190,6 +190,7 @@ enum class SpeedHack
 	IOPThread,
 	EECycleSkip, // GameDB: the EE cycle skip factor (0-3)
 	VUAot,       // GameDB: EnableVUAot (not a speedhack bit; applied by applyGameFixes)
+	SPU2Thread,  // GameDB: SPU2.ThreadedMixing (same)
 	MaxCount,
 };
 
@@ -1059,6 +1060,7 @@ struct Pcsx2Config
 		bool OutputMuted = false;
 		// ARMSX2 low-end CPU lever: skip the SPU2 reverb pipeline in MixCore. Off by default.
 		bool LightweightMode = false;
+		bool ThreadedMixing = false; // the mixing worker, see SPU2/spu2thread.h
 
 		AudioBackend Backend = DEFAULT_BACKEND;
 		SPU2SyncMode SyncMode = DEFAULT_SYNC_MODE;

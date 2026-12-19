@@ -7,7 +7,7 @@
 #include "IopDma.h"
 #include "IopHw.h"
 #include "R3000A.h"
-#include "Host.h"
+#include "Config.h"
 #include "common/Console.h"
 #include "common/Threading.h"
 
@@ -164,7 +164,7 @@ namespace SPU2Thread
 
 	void Start()
 	{
-		s_enabled = Host::GetBaseBoolSettingValue("SPU2", "ThreadedMixing", false);
+		s_enabled = EmuConfig.SPU2.ThreadedMixing;
 		s_syncDebug = std::getenv("PCSX2_SPU2_SYNC") != nullptr;
 		if (!s_enabled || s_running)
 			return;
