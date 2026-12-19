@@ -558,14 +558,6 @@ void LibretroHost::RegisterCoreOptions()
 			{{"software", "Software"}, {"vulkan", "Vulkan (Hardware)"}, {"opengl", "OpenGL (Hardware)"},
 				{nullptr, nullptr}},
 			"opengl"},
-		{"pcsx2_gs_back_thread", "GS Back Thread (Experimental)", nullptr,
-			"GV7 front/back split of the GS thread: GIF parsing stays on the GS thread while draw "
-			"building/submission moves to a second worker thread. Pipelined is the performance mode; "
-			"Inline Records and Lockstep are validation rungs. Needs a renderer restart to apply.",
-			nullptr, "performance",
-			{{"off", "Off"}, {"inline_records", "Inline Records (Validate)"},
-				{"lockstep", "Lockstep (Validate)"}, {"pipelined", "Pipelined (Fast)"}, {nullptr, nullptr}},
-			"off"},
 		{"pcsx2_upscale_multiplier", "Internal Resolution", nullptr,
 			"Internal rendering resolution multiplier. Also scales the output framebuffer.",
 			nullptr, "graphics",
@@ -674,14 +666,6 @@ void LibretroHost::RegisterCoreOptions()
 			"next settings reload.",
 			nullptr, "performance",
 			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
-		{"pcsx2_iop_thread", "IOP Thread", nullptr,
-			"Runs the IOP (sound, disc, pad, arcade board I/O) on its own thread instead of inside the "
-			"EE's event test (ARMSX2). Lockstep: the two threads take strict turns, no concurrency in "
-			"the arcade board code. Threaded: the IOP runs up to the lag bound behind the EE, needs a "
-			"spare core. Applies at the next settings reload.",
-			nullptr, "performance",
-			{{"disabled", "Disabled (Default)"}, {"lockstep", "Lockstep"}, {"threaded", "Threaded"}, {nullptr, nullptr}},
-			"disabled"},
 		{"pcsx2_spu2_thread", "SPU2 Mixing Thread", nullptr,
 			"Mixes the sound on its own thread instead of inside the EE's event test, with the same "
 			"samples. Sound interrupts and DMA completions reach the IOP slightly later. Needs a "
@@ -853,19 +837,6 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	s_settings_interface.SetBoolValue("SPU2/Output", "LightweightMode",
 		std::strcmp(get_option("pcsx2_lightweight_audio", "disabled"), "enabled") == 0);
 
-	{
-		static constexpr const char* kBackThreadModes[] = {"off", "inline_records", "lockstep", "pipelined"};
-		const char* back_thread = get_option("pcsx2_gs_back_thread", "off");
-		for (size_t i = 0; i < std::size(kBackThreadModes); i++)
-		{
-			if (std::strcmp(back_thread, kBackThreadModes[i]) == 0)
-			{
-				s_settings_interface.SetIntValue("EmuCore/GS", "GSBackThreadMode", static_cast<int>(i));
-				break;
-			}
-		}
-	}
-
 	const bool widescreen = std::strcmp(get_option("pcsx2_widescreen_patches", "disabled"), "enabled") == 0;
 	s_settings_interface.SetBoolValue("EmuCore", "EnableWideScreenPatches", widescreen);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableNoInterlacingPatches",
@@ -881,11 +852,6 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "EECycleSkip", get_int_option("pcsx2_ee_cycle_skip", "0"));
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "vuThread",
 		std::strcmp(get_option("pcsx2_mtvu", "disabled"), "enabled") == 0);
-	{
-		const char* iop = get_option("pcsx2_iop_thread", "disabled");
-		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThread", std::strcmp(iop, "disabled") != 0);
-		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThreadLockstep", std::strcmp(iop, "lockstep") == 0);
-	}
 	s_settings_interface.SetBoolValue("SPU2/Output", "ThreadedMixing",
 		std::strcmp(get_option("pcsx2_spu2_thread", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
