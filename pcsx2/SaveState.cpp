@@ -678,7 +678,6 @@ public:
 	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeIn(zf, SPU2VoiceBlocks_); }
 	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOut(writer, SPU2VoiceBlocks_); }
 	bool IsRequired() const override { return false; }
-	bool SupportsLegacy() const override { return false; }
 };
 
 class SavestateEntry_USB final : public BaseSavestateEntry

@@ -55,11 +55,11 @@ u32 eeDivideSignificandArm64(u32 sma, u32 smb, u64 T2, u32 T)
 	// ns and nc the pair before the shift, th the threshold. Off it: nr is
 	// -r_i, base is theta8_i(-1), and k lives in k0 and k1 by turns so the
 	// zero-digit test can read the old one after the new one is written.
-	u64 k0 = lt ? ~0ull : 0ull, k1 = 0;
+	u64 k0 = lt ? ~0ull : 0ull, k1;
 	s64 nr = -(s64)(lt ? sma : sma - smb);   // -r_0, r_i = (2^i ma) mod mb
 	s64 base = c1 - (nr << 10);
 	s64 th = base + (lt ? 0 : dth);
-	u32 ad = Dm, cc = 256, ns = sma << 9, nc = 0, c;
+	u32 ad = Dm, cc = 256, ns = sma << 9, nc, c;
 	u64 tA, tB, tC, tD, tE, tF;
 	const u64 T2inv = ~T2;
 	// One digit. `bit` is the quotient bit this step's h comes from, `ko` the
@@ -96,6 +96,8 @@ u32 eeDivideSignificandArm64(u32 sma, u32 smb, u64 T2, u32 T)
 	"csel %w[tD], %w[tD], %w[nc], ne\n" \
 	"cmp  %x[th], %x[tD]\n"                   /* gt: the upper digit */
 
+	// k1 and nc are written before they are read: plain outputs, which keeps the
+	// operands within GCC's limit of 30.
 	__asm__ volatile(
 		// step 0 consumes the digit +1 and has no zero-digit case
 		"eor  %w[tD], %w[cc], %w[ns], lsl #1\n"
@@ -129,8 +131,8 @@ u32 eeDivideSignificandArm64(u32 sma, u32 smb, u64 T2, u32 T)
 		EE_DIVUNIT_STEP(2, k1, k0)
 		EE_DIVUNIT_STEP(1, k0, k1)
 		"cset %w[c], gt\n"
-		: [k0] "+&r"(k0), [k1] "+&r"(k1), [nr] "+&r"(nr), [base] "+&r"(base), [th] "+&r"(th),
-		  [ad] "+&r"(ad), [cc] "+&r"(cc), [ns] "+&r"(ns), [nc] "+&r"(nc), [c] "=&r"(c),
+		: [k0] "+&r"(k0), [k1] "=&r"(k1), [nr] "+&r"(nr), [base] "+&r"(base), [th] "+&r"(th),
+		  [ad] "+&r"(ad), [cc] "+&r"(cc), [ns] "+&r"(ns), [nc] "=&r"(nc), [c] "=&r"(c),
 		  [tA] "=&r"(tA), [tB] "=&r"(tB), [tC] "=&r"(tC), [tD] "=&r"(tD), [tE] "=&r"(tE), [tF] "=&r"(tF)
 		: [T2inv] "r"(T2inv), [smb] "r"((u64)smb), [c1] "r"(c1), [dth] "r"(dth), [Dm] "r"(Dm), [Dp] "r"(Dp), [c256] "r"(256u)
 		: "cc");
