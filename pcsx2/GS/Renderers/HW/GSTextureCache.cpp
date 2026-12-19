@@ -2395,11 +2395,9 @@ void GSTextureCache::CombineAlignedInsideTargets(Target* target, GSTextureCache:
 
 					if (src && src->m_from_target == t)
 					{
-						src->m_texture = t->m_texture;
+						if (SourceTakesTargetTexture(src, t))
+							t->m_texture = nullptr;
 						src->m_from_target = target;
-						src->m_shared_texture = false;
-						src->m_target_direct = false;
-						t->m_texture = nullptr;
 					}
 
 					InvalidateSourcesFromTarget(t);
@@ -2440,7 +2438,7 @@ void GSTextureCache::RescaleHelper::SetNewSize(const GSVector2i& new_size, float
 
 GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, int type,
 	bool used, u32 fbmask, bool preload, bool preserve_rgb, bool preserve_alpha, const GSVector4i draw_rect,
-	bool is_shuffle, bool possible_clear, bool preserve_scale, GSTextureCache::Source* src, GSTextureCache::Target* ds, int offset)
+	bool is_shuffle, bool possible_clear, bool preserve_scale, GSTextureCache::Source* src, GSTextureCache::Target* held, int offset)
 {
 	const GSLocalMemory::psm_t& psm_s = GSLocalMemory::m_psm[TEX0.PSM];
 	const u32 bp = TEX0.TBP0;
@@ -2482,7 +2480,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 					if ((!(valid_mask & GSUtil::GetChannelMask(TEX0.PSM)) || (!is_shuffle && TEX0.TBW < (t->m_TEX0.TBW / 2))) || 
 						(!is_shuffle && GSLocalMemory::m_psm[t->m_TEX0.PSM].bpp != GSLocalMemory::m_psm[TEX0.PSM].bpp))
 					{
-						if (!preserve_rgb && !preserve_alpha && (!src || src->m_from_target != t) && (valid_mask & GSUtil::GetChannelMask(TEX0.PSM)))
+						if (t != held && !preserve_rgb && !preserve_alpha && (!src || src->m_from_target != t) && (valid_mask & GSUtil::GetChannelMask(TEX0.PSM)))
 						{
 							InvalidateSourcesFromTarget(t);
 							i = list->erase(i);
@@ -2570,7 +2568,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 
 					break;
 				}
-				else if (!(src && src->m_from_target == t))
+				else if (t != held && !(src && src->m_from_target == t))
 				{
 					GL_INS("TC: Deleting RT BP 0x%x BW %d PSM %s due to change in target", t->m_TEX0.TBP0, t->m_TEX0.TBW, GSUtil::GetPSMName(t->m_TEX0.PSM));
 					InvalidateSourcesFromTarget(t);
@@ -2605,7 +2603,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 				const bool is_aligned_ok = widthpage_offset == 0 || ((min_rect.width() <= static_cast<int>((t->m_TEX0.TBW - widthpage_offset) * 64) && (t->m_TEX0.TBW == TEX0.TBW || TEX0.TBW == 1)) && bp >= t->m_TEX0.TBP0);
 				const bool no_target_or_newer = (!new_dst || ((GSRendererHW::GetInstance()->s_n - new_dst->m_last_draw) < (GSRendererHW::GetInstance()->s_n - t->m_last_draw)));
 				const bool width_match = (t->m_TEX0.TBW == TEX0.TBW || (TEX0.TBW == 1 && draw_rect.w <= GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs.y));
-				const bool ds_offset = !ds || offset != 0;
+				const bool ds_offset = !held || offset != 0;
 				const bool is_double_buffer = TEX0.TBP0 == ((((t->m_end_block + 1) - t->m_TEX0.TBP0) / 2) + t->m_TEX0.TBP0);
 				const bool source_match = src && src->m_TEX0.TBP0 <= bp && src->m_end_block > bp && src->m_TEX0.TBW == TEX0.TBW && src->m_from_target && src->m_from_target == t && t->Inside(bp, TEX0.TBW, TEX0.PSM, min_rect);
 				const bool was_used_last_draw = t->m_last_draw == (GSRendererHW::GetInstance()->s_n - 1);
@@ -2616,7 +2614,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 				{
 					// If it overlaps but the target is huge and the Z isn't offset, we need to split the buffer, so let's shrink this one down.
 					// 896 is just 448 * 2,just gives the buffer chance to be larger than normal, in case they do something like 640x640, or something ridiculous.
-					if (!is_shuffle && (ds && offset == 0 && (t->m_valid.w >= 896) && ((((t->m_end_block + 1) - t->m_TEX0.TBP0) >> 1) + t->m_TEX0.TBP0) <= bp))
+					if (!is_shuffle && (held && offset == 0 && (t->m_valid.w >= 896) && ((((t->m_end_block + 1) - t->m_TEX0.TBP0) >> 1) + t->m_TEX0.TBP0) <= bp))
 					{
 						const u32 local_offset = (((bp - t->m_TEX0.TBP0) >> 5) / std::max(t->m_TEX0.TBW, 1U)) * s_psm.pgs.y;
 						if ((new_dst = CreateTarget(TEX0, GSVector2i(t->m_valid.z, t->m_valid.w - local_offset), GSVector2i(t->m_valid.z, t->m_valid.w - local_offset), rescaler.m_scale, type, true, fbmask, false, false, preserve_rgb || preserve_alpha, GSVector4i::zero(), src)))
@@ -2664,7 +2662,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 							if (iteration == 0)
 							{
 								GL_INS("TC: Deleting RT BP 0x%x BW %d PSM %s due to change in target", t->m_TEX0.TBP0, t->m_TEX0.TBW, GSUtil::GetPSMName(t->m_TEX0.PSM));
-								InvalidateSourcesFromTarget(t);
+								InvalidateSourcesFromTarget(t, src);
 								i = list->erase(i);
 								delete t;
 							}
@@ -2685,10 +2683,10 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 					const bool all_dirty = dirty_rect.eq(t->m_valid);
 
 
-					if (!is_shuffle && !dirty_rect.rempty() && (!preserve_alpha && !preserve_rgb) && (GSRendererHW::GetInstance()->s_n - 3) > t->m_last_draw)
+					if (t != held && !is_shuffle && !dirty_rect.rempty() && (!preserve_alpha && !preserve_rgb) && (GSRendererHW::GetInstance()->s_n - 3) > t->m_last_draw)
 					{
 						GL_INS("TC: Deleting RT BP 0x%x BW %d PSM %s due to dirty areas not preserved (Likely change in target)", t->m_TEX0.TBP0, t->m_TEX0.TBW, GSUtil::GetPSMName(t->m_TEX0.PSM));
-						InvalidateSourcesFromTarget(t);
+						InvalidateSourcesFromTarget(t, src);
 						i = list->erase(i);
 						delete t;
 
@@ -2735,7 +2733,7 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 	if (dst)
 	{
 		dst = ProcessTargetAfterLookup(rescaler, dst, TEX0, size, type, used, fbmask, false, preload, preserve_rgb,
-			preserve_alpha, draw_rect, is_shuffle, possible_clear, preserve_scale, src, ds, offset);
+			preserve_alpha, draw_rect, is_shuffle, possible_clear, preserve_scale, src, held, offset);
 	}
 	else if (!GSConfig.UserHacks_DisableDepthSupport)
 	{
@@ -2758,18 +2756,11 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 				}
 				// If the format is completely different, but it's the same location, it's likely just overwriting it, so get rid.
 				// Make sure it's not currently in use, that could be bad.
-				if (!is_shuffle && (!ds || (ds != t)) &&
+				if (!is_shuffle && t != held &&
 					t->m_TEX0.TBW != TEX0.TBW && TEX0.TBW != 1 && !preserve_rgb && min_rect.w > GSLocalMemory::m_psm[t->m_TEX0.PSM].pgs.y)
 				{
-					if (src && src->m_target && src->m_from_target == t && src->m_target_direct)
-					{
-						src->m_target_direct = false;
-						src->m_shared_texture = false;
-						t->m_texture = nullptr;
-					}
-
 					GL_CACHE("TC: Deleting Z draw %d", GSRendererHW::GetInstance()->s_n);
-					InvalidateSourcesFromTarget(t);
+					InvalidateSourcesFromTarget(t, src);
 					i = rev_list.erase(i);
 					delete t;
 					continue;
@@ -2795,19 +2786,12 @@ GSTextureCache::Target* GSTextureCache::LookupDrawTarget(GIFRegTEX0 TEX0, const 
 						}
 					}
 
-					// Probably an old target, get rid of it.
-					if (remove_target)
+					// Probably an old target, get rid of it, unless this draw holds it.
+					if (remove_target && t != held)
 					{
-						// DT Racer hits this path and causes a crash when RT in RT is disabled,
-						// so let's make sure source and target texture isn't linked/shared before deleting the target.
-						if (src && src->m_target && src->m_from_target == t && src->m_target_direct)
-						{
-							src->m_target_direct = false;
-							src->m_shared_texture = false;
-							t->m_texture = nullptr;
-						}
-
-						InvalidateSourcesFromTarget(t);
+						// DT Racer hits this path and causes a crash when RT in RT is disabled: the draw's source keeps
+						// the target's texture.
+						InvalidateSourcesFromTarget(t, src);
 						i = rev_list.erase(i);
 						delete t;
 						continue;
@@ -3096,12 +3080,10 @@ GSTextureCache::Target* GSTextureCache::ProcessTargetAfterLookup(RescaleHelper& 
 				dst->m_texture->GetWidth(), dst->m_texture->GetHeight(), dst->m_scale,
 				rescaler.m_new_scaled_size.x, rescaler.m_new_scaled_size.y, rescaler.m_scale);
 
-			if (src && src->m_from_target && src->m_from_target == dst)
+			// The draw's source keeps the old texture when it shares it; one with a texture of its own lets the target
+			// resize as any other.
+			if (src && src->m_from_target == dst && SourceTakesTargetTexture(src, dst))
 			{
-				src->m_texture = dst->m_texture;
-				src->m_target_direct = false;
-				src->m_shared_texture = false;
-
 				if (!req_copy)
 					dst->ResizeTexture(rescaler.m_new_size.x, rescaler.m_new_size.y, true, true, GSVector4i(rescaler.m_dRect), true);
 				else
@@ -3559,6 +3541,10 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 
 	// Check all old targets to determine if we can load from them.
 	// May remove old targets than can be incorporated into the new one.
+	// Removing a target removes the sources made from it, and the draw goes on to read its own source: the target
+	// that source was made from is removed here only after the source is moved onto the new target or given the old
+	// target's texture.
+	const auto source_reads = [src](const Target* t) { return src && src->m_from_target == t; };
 	if (psm_s.depth == 0)
 	{
 		// New target is a color format.
@@ -3584,7 +3570,7 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 				if (old_dst->m_TEX0.PSM != dst->m_TEX0.PSM ||
 					!old_dst->Overlaps(dst->m_TEX0.TBP0, dst->m_TEX0.TBW, dst->m_TEX0.PSM, dst_valid))
 				{
-					if (old_dst->m_TEX0.TBP0 == dst->m_TEX0.TBP0 && dst_end_block >= old_dst->m_end_block && (!src || !src->m_target || src->m_from_target != old_dst))
+					if (old_dst->m_TEX0.TBP0 == dst->m_TEX0.TBP0 && dst_end_block >= old_dst->m_end_block && !source_reads(old_dst))
 					{
 						InvalidateSourcesFromTarget(old_dst);
 						i = list.erase(j);
@@ -3654,7 +3640,7 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 						{
 							const int new_height = block_diff / (GS_BLOCKS_PER_PAGE * old_pages_wide) * psm_s.pgs.y;
 							old_dst->m_valid = old_dst->m_valid.rintersect(GSVector4i(0, 0, old_dst->GetUnscaledWidth(), new_height));
-							if (old_dst->m_valid.rempty())
+							if (old_dst->m_valid.rempty() && !source_reads(old_dst))
 							{
 								InvalidateSourcesFromTarget(old_dst);
 								i = list.erase(j);
@@ -3665,7 +3651,7 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 					}
 
 					// Check if this got messed with at some point, if it did just nuke it.
-					if (!preserve_target && old_dst->m_age > 0)
+					if (!preserve_target && old_dst->m_age > 0 && !source_reads(old_dst))
 					{
 						InvalidateSourcesFromTarget(old_dst);
 						i = list.erase(j);
@@ -3684,6 +3670,12 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 				const u32 horizontal_page_offset_end = horizontal_page_offset_start + (draw_rect.width() / psm_s.pgs.x);
 				if (horizontal_page_offset_start > 0 && horizontal_page_offset_end > new_buffer_width && !old_dst->m_dirty.empty())
 				{
+					if (source_reads(old_dst))
+					{
+						i++;
+						continue;
+					}
+
 					InvalidateSourcesFromTarget(old_dst);
 					i = list.erase(j);
 					delete old_dst;
@@ -3815,13 +3807,18 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 						}
 					}
 
-					// src is using this target, so point it at the new copy.
-					if (src && src->m_target && src->m_from_target == old_dst)
+					// src is made from this target, so it is made from the new one now. One that reads the old
+					// target's texture in place reads the new one's at the offset the old one was copied to; one with
+					// a texture of its own keeps it.
+					if (source_reads(old_dst))
 					{
+						if (SourceSharesTargetTexture(src, old_dst))
+						{
+							src->m_texture = dst->m_texture;
+							src->m_region.SetY(src->m_region.GetMinY() + dst_offset_height, src->m_region.GetMaxY() + dst_offset_height);
+							src->m_region.SetX(src->m_region.GetMinX() + dst_offset_width, src->m_region.GetMaxX() + dst_offset_width);
+						}
 						src->m_from_target = dst;
-						src->m_texture = dst->m_texture;
-						src->m_region.SetY(src->m_region.GetMinY() + dst_offset_height, src->m_region.GetMaxY() + dst_offset_height);
-						src->m_region.SetX(src->m_region.GetMinX() + dst_offset_width, src->m_region.GetMaxX() + dst_offset_width);
 					}
 
 					InvalidateSourcesFromTarget(old_dst);
@@ -3909,17 +3906,9 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 								if (GSTexture* tex = g_gs_device->CreateCompatible(old_dst->m_texture, true))
 								{
 									g_gs_device->CopyRect(old_dst->m_texture, tex, GSVector4i(0, height_adjust * old_dst->m_scale, old_dst->m_texture->GetWidth(), old_dst->m_texture->GetHeight()), 0, 0);
-									if (src && src->m_target && src->m_from_target == old_dst)
-									{
-										src->m_from_target = old_dst;
-										src->m_texture = old_dst->m_texture;
-										src->m_target_direct = false;
-										src->m_shared_texture = false;
-									}
-									else
-									{
+									// The draw's source keeps the old texture when it shares it.
+									if (!source_reads(old_dst) || !SourceTakesTargetTexture(src, old_dst))
 										g_gs_device->Recycle(old_dst->m_texture);
-									}
 									old_dst->m_texture = tex;
 								}
 							}
@@ -3927,24 +3916,9 @@ bool GSTextureCache::PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, cons
 						
 						if (delete_target)
 						{
-							if (src && src->m_target && src->m_from_target == old_dst)
-							{
-								src->m_from_target = nullptr;
-								src->m_texture = old_dst->m_texture;
-								src->m_target_direct = false;
-								src->m_shared_texture = false;
-
-								old_dst->m_texture = nullptr;
-								i = list.erase(j);
-								delete old_dst;
-							}
-							else
-							{
-								InvalidateSourcesFromTarget(old_dst);
-								i = list.erase(j);
-								delete old_dst;
-							}
-
+							InvalidateSourcesFromTarget(old_dst, src);
+							i = list.erase(j);
+							delete old_dst;
 							continue;
 						}
 					}
@@ -5990,8 +5964,24 @@ void GSTextureCache::InvalidateVideoMemSubTarget(GSTextureCache::Target* rt)
 	}
 }
 
-void GSTextureCache::InvalidateSourcesFromTarget(const Target* t)
+bool GSTextureCache::SourceTakesTargetTexture(Source* src, const Target* t)
 {
+	if (!SourceSharesTargetTexture(src, t))
+		return false;
+	src->m_target_direct = false;
+	src->m_shared_texture = false;
+	return true;
+}
+
+void GSTextureCache::InvalidateSourcesFromTarget(Target* t, Source* keep)
+{
+	if (keep && keep->m_from_target == t)
+	{
+		if (SourceTakesTargetTexture(keep, t))
+			t->m_texture = nullptr;
+		keep->m_from_target = nullptr;
+	}
+
 	for (auto it = m_src.m_surfaces.begin(); it != m_src.m_surfaces.end();)
 	{
 		Source* src = *it++;
