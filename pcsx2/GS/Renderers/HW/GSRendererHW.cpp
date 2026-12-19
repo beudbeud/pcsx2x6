@@ -9801,6 +9801,11 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 		GSVector4i::loadh(texsize).rintersect(ComputeBoundingBoxTex(texsize, tmm.coverage, tex_region, texscale));
 
 	m_conf.scissor = (date_options.enabled && !date_options.barrier) ? m_conf.drawarea : scissor;
+	// A tile renderer bounds its job by the scissors of the draws in it: under the game's scissor a small
+	// draw into a target loads and stores every tile of the target, under the area the draw covers only
+	// the tiles it touches. Vulkan gives its render pass the same area.
+	if (g_gs_device->Features().scissor_bounds_job && !m_conf.drawarea.rempty())
+		m_conf.scissor = m_conf.drawarea;
 
 	HandleFlatShadedVertices();
 

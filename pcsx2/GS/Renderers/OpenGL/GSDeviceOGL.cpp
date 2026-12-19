@@ -943,6 +943,17 @@ bool GSDeviceOGL::CheckFeatures()
 		// texture still sampled by queued, unsubmitted draws ran ahead of them. A glFlush before such
 		// an upload fixes it (glFinish per draw also did; Vulkan never showed it).
 		m_bugs.upload_overtakes_draws = m_features.cpu_copy_image;
+
+		// V3D (Mesa 25.3.6, v3dx_emit.c): a job covers the viewport, cut down to the scissor when there is
+		// one, and it loads and stores every tile it covers. So each draw is scissored to its own area and
+		// a copy of part of a texture goes as a scissored blit (CopyRect).
+		// PCSX2_GS_SCISSOR_DRAWAREA=0 and PCSX2_GL_COPY_BOUNDED=0 turn one or the other off (bench).
+		const auto env_off = [](const char* name) {
+			const char* e = std::getenv(name);
+			return e && *e == '0';
+		};
+		m_features.scissor_bounds_job = m_features.cpu_copy_image && !env_off("PCSX2_GS_SCISSOR_DRAWAREA");
+		m_copy_bounded = m_features.cpu_copy_image && !env_off("PCSX2_GL_COPY_BOUNDED");
 	}
 
 	m_features.provoking_vertex_last = true;
@@ -2074,7 +2085,34 @@ void GSDeviceOGL::CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r
 		}
 
 		// Do copy.
-		glCopyTextureSubImage2D(did, 0, destX, destY, r.x, r.y, r.width(), r.height());
+		//
+		// V3D: Mesa draws a copy of part of a texture as a quad whose viewport is the whole destination
+		// (u_blitter), and the job loads and stores every tile of it. Mesa gives the quad a scissor only
+		// when clipping cut the blit's destination rectangle, so the copy goes as a framebuffer blit one
+		// pixel wider than asked, cut back by the scissor: the same pixels, and a job of the copied tiles.
+		const bool whole_destination = destX == 0 && destY == 0 && r.width() == dTex->GetWidth() &&
+									   r.height() == dTex->GetHeight();
+		if (m_copy_bounded && !draw_in_depth && !whole_destination)
+		{
+			const u32 old_color_mask = GLState::wrgba;
+			OMSetColorMaskState();
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fbo_write);
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, did, 0);
+			// CommitClear may have left a depth texture on this container.
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,
+				m_features.framebuffer_fetch ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+			glScissor(destX, destY, r.width(), r.height());
+			glBlitFramebuffer(r.x, r.y, r.x + r.width() + 1, r.y + r.height() + 1, destX, destY,
+				destX + r.width() + 1, destY + r.height() + 1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+			glScissor(GLState::scissor.x, GLState::scissor.y, GLState::scissor.width(), GLState::scissor.height());
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLState::fbo);
+			OMSetColorMaskState(OMColorMaskSelector(old_color_mask));
+		}
+		else
+		{
+			glCopyTextureSubImage2D(did, 0, destX, destY, r.x, r.y, r.width(), r.height());
+		}
 
 		// Unbind attachments.
 		if (draw_in_depth)

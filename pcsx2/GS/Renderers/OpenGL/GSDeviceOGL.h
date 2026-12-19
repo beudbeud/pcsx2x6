@@ -179,6 +179,7 @@ private:
 		bool upload_overtakes_draws : 1; ///< V3D: a texture upload can land before queued draws that sample the texture have run
 	} m_bugs;
 
+	bool m_copy_bounded = false; ///< A copy of part of a colour texture goes as a scissored blit (V3D).
 	u32 m_flush_epoch = 1; ///< Bumped by FlushBeforeUpload; a texture sampled in the current epoch has unsubmitted readers
 
 	bool m_disable_download_pbo = false;
