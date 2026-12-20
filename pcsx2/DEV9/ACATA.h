@@ -102,6 +102,8 @@ namespace ACATA
     }
     void SetEnv(std::string ata_img_path, std::string ata_img_filename, std::string Media);
     void SetImgPath(const char* S);
+    // Decompress a CHD's next hunks on a second thread (ChdImage::SetReadahead). Taken when the image opens.
+    void SetChdReadahead(bool on);
     // Where a CHD hard drive's writes are kept, beside the game's SRAM (ChdImage::OpenWrites).
     extern std::string writespath;
     void SetWritesFile(std::string path);

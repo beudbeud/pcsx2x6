@@ -58,6 +58,7 @@
 
 #include "pcsx2/Achievements.h"
 #include "pcsx2/Config.h"
+#include "pcsx2/DEV9/ACATA.h"
 #include "pcsx2/GS/GS.h"
 #include "pcsx2/GS/Renderers/OpenGL/GLContextGLX.h" // SetShareContext for zero-copy HW render
 #include "pcsx2/Host/AudioStream.h"
@@ -685,6 +686,12 @@ void LibretroHost::RegisterCoreOptions()
 			"hangs or skips FMVs).",
 			nullptr, "performance",
 			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
+		{"pcsx2_chd_readahead", "CHD Read-Ahead (Arcade)", nullptr,
+			"Decompresses the arcade disc image's next blocks on a second thread, so a load in the "
+			"middle of a scene does not stall the emulation. Helps most with LZMA-compressed CHDs. "
+			"Same data, needs a spare core. Applies when the game starts.",
+			nullptr, "performance",
+			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
 		{"pcsx2_perf_log", "Performance Log", nullptr,
 			"Print the per-thread load line (fps | EE GS GSB VU | GPU) to the frontend log every ~5s. "
 			"The bench/tuning workflow reads these lines; costs nothing measurable.",
@@ -874,6 +881,7 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	const char* perf_log_env = std::getenv("PCSX2_PERF_LOG");
 	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowGPU",
 		perf_log_on || (perf_log_env && perf_log_env[0] == '1' && perf_log_env[1] == '\0'));
+	ACATA::SetChdReadahead(std::strcmp(get_option("pcsx2_chd_readahead", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "fastCDVD",
 		std::strcmp(get_option("pcsx2_fast_cdvd", "disabled"), "enabled") == 0);
 	s_settings_interface.SetIntValue("EmuCore/GS", "texture_preloading",
