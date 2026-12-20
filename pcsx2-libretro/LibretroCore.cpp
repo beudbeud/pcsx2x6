@@ -90,6 +90,13 @@
 
 #include "fmt/format.h"
 
+// MTVU and the SPU2 mixing thread: they relieve the EE thread on desktop CPUs, MTVU loses on RPi5.
+#if defined(__aarch64__)
+static constexpr const char* THREADED_DEFAULT = "disabled";
+#else
+static constexpr const char* THREADED_DEFAULT = "enabled";
+#endif
+
 
 namespace LibretroHost
 {
@@ -652,7 +659,7 @@ void LibretroHost::RegisterCoreOptions()
 			"slightly SLOWER on RPi5, where the EE thread is already the bottleneck and the "
 			"extra sync costs more than it saves. Applies on the fly.",
 			nullptr, "performance",
-			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
+			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, THREADED_DEFAULT},
 		{"pcsx2_gamedb_perf", "Per-Game Performance Profile (GameDB)", nullptr,
 			"Applies the speedHacks block of the game's GameIndex.yaml entry (EE cycle skip, VU1 AOT, "
 			"MTVU...) on top of the options below. Disable to run every game with the options as set "
@@ -671,7 +678,7 @@ void LibretroHost::RegisterCoreOptions()
 			"samples. Sound interrupts and DMA completions reach the IOP slightly later. Needs a "
 			"spare core.",
 			nullptr, "performance",
-			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
+			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, THREADED_DEFAULT},
 		{"pcsx2_fast_cdvd", "Fast CDVD", nullptr,
 			"Removes the emulated DVD seek/read delays. Shortens loads and menu/character-select "
 			"asset streaming; a few titles depend on real disc timing (leave disabled if a game "
@@ -851,9 +858,9 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "EECycleRate", get_int_option("pcsx2_ee_cycle_rate", "0"));
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "EECycleSkip", get_int_option("pcsx2_ee_cycle_skip", "0"));
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "vuThread",
-		std::strcmp(get_option("pcsx2_mtvu", "disabled"), "enabled") == 0);
+		std::strcmp(get_option("pcsx2_mtvu", THREADED_DEFAULT), "enabled") == 0);
 	s_settings_interface.SetBoolValue("SPU2/Output", "ThreadedMixing",
-		std::strcmp(get_option("pcsx2_spu2_thread", "disabled"), "enabled") == 0);
+		std::strcmp(get_option("pcsx2_spu2_thread", THREADED_DEFAULT), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
 		std::strcmp(get_option("pcsx2_gamedb_perf", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot",
