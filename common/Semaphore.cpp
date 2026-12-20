@@ -9,6 +9,8 @@
 #include "common/RedtapeWindows.h"
 #endif
 
+#include <cerrno>
+#include <ctime>
 #include <limits>
 
 // --------------------------------------------------------------------------------------
@@ -84,7 +86,7 @@ void Threading::WorkSema::WaitForWorkWithSpin()
 			m_sema.Wait();
 			break;
 		}
-		waited += ShortSpin();
+		waited += ShortSpinOn(m_state, value);
 		value = m_state.load(std::memory_order_relaxed);
 	}
 	// Clear back to STATE_RUNNING_0 (but preserve waiting empty flag)
@@ -117,7 +119,7 @@ bool Threading::WorkSema::WaitForEmptyWithSpin()
 			return !IsDead(value); // STATE_SLEEPING or STATE_SPINNING, queue is empty!
 		if (waited > SPIN_TIME_NS && m_state.compare_exchange_weak(value, value | STATE_FLAG_WAITING_EMPTY, std::memory_order_acquire))
 			break;
-		waited += ShortSpin();
+		waited += ShortSpinOn(m_state, value);
 		value = m_state.load(std::memory_order_acquire);
 	}
 	pxAssertMsg(!(value & STATE_FLAG_WAITING_EMPTY), "Multiple threads attempted to wait for empty (not currently supported)");
@@ -172,6 +174,25 @@ void Threading::KernelSemaphore::Wait()
 	WaitForSingleObject(m_sema, INFINITE);
 #else
 	sem_wait(&m_sema);
+#endif
+}
+
+bool Threading::KernelSemaphore::TimedWait(u32 microseconds)
+{
+#ifdef _WIN32
+	return WaitForSingleObject(m_sema, (microseconds + 999) / 1000) == WAIT_OBJECT_0;
+#else
+	// sem_timedwait takes an absolute CLOCK_REALTIME deadline. A clock step
+	// only makes this wait shorter or longer, never lost.
+	timespec deadline;
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += static_cast<long>(microseconds % 1000000) * 1000;
+	deadline.tv_sec += microseconds / 1000000 + deadline.tv_nsec / 1000000000;
+	deadline.tv_nsec %= 1000000000;
+	int res;
+	while ((res = sem_timedwait(&m_sema, &deadline)) != 0 && errno == EINTR)
+		;
+	return res == 0;
 #endif
 }
 

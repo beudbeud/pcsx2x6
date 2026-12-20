@@ -11,6 +11,10 @@ target_link_libraries(PCSX2 PRIVATE PCSX2_FLAGS)
 
 target_compile_features(PCSX2_FLAGS INTERFACE cxx_std_17)
 target_compile_definitions(PCSX2_FLAGS INTERFACE "${PCSX2_DEFS}")
+
+if(BUILD_LIBRETRO_CORE)
+	target_compile_definitions(PCSX2_FLAGS INTERFACE BUILD_LIBRETRO_CORE)
+endif()
 target_compile_options(PCSX2_FLAGS INTERFACE "${PCSX2_WARNINGS}")
 
 # Check that people use the good file
@@ -65,6 +69,7 @@ set(pcsx2Sources
 	FW.cpp
 	FiFo.cpp
 	FPU.cpp
+	EeFpuModel.cpp
 	GameList.cpp
 	Gif.cpp
 	Gif_Logger.cpp
@@ -86,6 +91,10 @@ set(pcsx2Sources
 	IopHw.cpp
 	IopIrq.cpp
 	IopMem.cpp
+	IopThread/IopChannels.cpp
+	IopThread/IopThread.cpp
+	IopThread/IopThreadMode.cpp
+	IopThread/IopThreadVm.cpp
 	PINE.cpp
 	Mdec.cpp
 	Memory.cpp
@@ -133,7 +142,11 @@ set(pcsx2Sources
 	VU0microInterp.cpp
 	VU1micro.cpp
 	VU1microInterp.cpp
+	VU1Trace.cpp
 	VUflags.cpp
+	vu_capture.cpp
+	microVU_Divtrace.cpp
+	ee_divtrace.cpp
 	VUmicroMem.cpp
 	VUops.cpp
 )
@@ -166,6 +179,14 @@ set(pcsx2Headers
 	IopGte.h
 	IopHw.h
 	IopMem.h
+	IopThread/IopChannels.h
+	IopThread/EeBridge.h
+	IopThread/IopBridge.h
+	IopThread/IopThread.h
+	IopThread/IopThreadMode.h
+	IopThread/IopThreadVm.h
+	IopThread/OwnerAsserts.h
+	IopThread/SharedWord.h
 	LayeredSettingsInterface.h
 	PINE.h
 	Mdec.h
@@ -195,13 +216,20 @@ set(pcsx2Headers
 	SupportURLs.h
 	StateWrapper.h
 	Vif_Dma.h
+	vu_capture.h
+	microVU_Divtrace.h
+	ee_divtrace.h
 	Vif.h
 	Vif_Unpack.h
 	VMManager.h
 	vtlb.h
+	VU1Trace.h
 	VUflags.h
 	VUmicro.h
-	VUops.h)
+	VUops.h
+	EeFpuModel.h
+	VuMulBand.h
+	VuEfuModel.h)
 
 # CDVD sources
 set(pcsx2CDVDSources
@@ -253,6 +281,7 @@ set(pcsx2SPU2Sources
 	SPU2/Reverb.cpp
 	SPU2/spu2freeze.cpp
 	SPU2/spu2sys.cpp
+	SPU2/spu2thread.cpp
 	SPU2/Wavedump_wav.cpp
 )
 
@@ -268,6 +297,7 @@ set(pcsx2SPU2Headers
 	SPU2/Dma.h
 	SPU2/interpolate_table.h
 	SPU2/spu2.h
+	SPU2/spu2thread.h
 	SPU2/regs.h
 	SPU2/spdif.h
 )
@@ -324,6 +354,7 @@ set(pcsx2DEV9Sources
 	DEV9/ACATA.cpp
 	DEV9/ACATA_IO.cpp
 	DEV9/ACATA_IO_CHD.cpp
+	DEV9/ACATA_IO_WRITES.h
 	DEV9/ACATAPI.cpp
 	DEV9/ACCardReader.cpp
 	DEV9/ACCardFile.cpp
@@ -527,6 +558,7 @@ set(pcsx2GSSources
 	GS/Renderers/Common/GSTexture.cpp
 	GS/Renderers/Common/GSVertexTrace.cpp
 	GS/Renderers/Null/GSRendererNull.cpp
+	GS/Renderers/Null/GSDeviceNull.cpp
 	GS/Renderers/HW/GSHwHack.cpp
 	GS/Renderers/HW/GSRendererHW.cpp
 	GS/Renderers/HW/GSTextureCache.cpp
@@ -539,6 +571,7 @@ set(pcsx2GSSources
 set(pcsx2GSHeaders
 	GS/GSAlignedClass.h
 	GS/GSBlock.h
+	GS/GSBackQueue.h
 	GS/GSCapture.h
 	GS/GSClut.h
 	GS/GSDrawingContext.h
@@ -570,6 +603,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/Common/GSVertex.h
 	GS/Renderers/Common/GSVertexTrace.h
 	GS/Renderers/Null/GSRendererNull.h
+	GS/Renderers/Null/GSDeviceNull.h
 	GS/Renderers/HW/GSHwHack.h
 	GS/Renderers/HW/GSRendererHW.h
 	GS/Renderers/HW/GSTextureCache.h
@@ -626,10 +660,18 @@ if(USE_OPENGL)
 		list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextWGL.h)
 		target_link_libraries(PCSX2_FLAGS INTERFACE opengl32.lib WinPixEventRuntime::WinPixEventRuntime)
 	else()
-		if(X11_API OR WAYLAND_API)
-			list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextEGL.cpp)
-			list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextEGL.h)
-		endif()
+		# Always include the base EGL context on Linux/non-Windows.
+		# GLContextEGL supports EGL_PLATFORM_SURFACELESS_MESA for KMS/headless
+		# builds (e.g. libretro) where X11 and Wayland are both disabled.
+		list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextEGL.cpp)
+		list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextEGL.h)
+
+		# Pure-GLX offscreen context for the headless/libretro case on X11 desktops
+		# (RetroArch video_driver=gl holds a GLX context which blocks EGL on NVIDIA).
+		# libX11/libGL are dlopen'd at runtime, so no link dependency is added and it
+		# is a no-op on KMS/headless systems without an X server.
+		list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextGLX.cpp)
+		list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextGLX.h)
 
 		if(X11_API)
 			list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextEGLX11.cpp)
@@ -1080,13 +1122,61 @@ set(pcsx2x86Headers
 # ARM64
 set(pcsx2arm64Sources
 	arm64/AsmHelpers.cpp
+	arm64/iCore-arm64.cpp
+	arm64/iR3000A-arm64.cpp
+	arm64/iR3000Atables-arm64.cpp
+	arm64/iR5900-arm64.cpp
+	arm64/iR5900Templates-arm64.cpp
+	x86/BaseblockEx.cpp  # arch-neutral baseblock manager, shared with the x86 build
+	arm64/iR5900Arit-arm64.cpp
+	arm64/iR5900AritImm-arm64.cpp
+	arm64/iR5900Branch-arm64.cpp
+	arm64/iR5900Jump-arm64.cpp
+	arm64/iR5900LoadStore-arm64.cpp
+	arm64/recVTLB-arm64.cpp
+	arm64/RecVtlbPreserveMost.cpp
+	arm64/RecVtlbPreserveMost.S
+	arm64/iR5900Move-arm64.cpp
+	arm64/iR5900MultDiv-arm64.cpp
+	arm64/iR5900Shift-arm64.cpp
+	arm64/iR5900Misc-arm64.cpp
+	arm64/iCOP2-arm64.cpp
+	arm64/iCOP0-arm64.cpp
+	arm64/iFPU-arm64.cpp
+	arm64/iFPUd-arm64.cpp
+	arm64/iMMI-arm64.cpp
 	arm64/Vif_Dynarec.cpp
 	arm64/Vif_UnpackNEON.cpp
 	arm64/RecStubs.cpp
+	arm64/microVU-arm64.cpp
+	arm64/FPU-divunit-arm64.cpp
+	arm64/vuaot/VuAotBackground.cpp
+	arm64/vuaot/VuAotDecode.cpp
+	arm64/vuaot/VuAotGraph.cpp
+	arm64/vuaot/VuAotIR.cpp
+	arm64/vuaot/VuAotLower.cpp
+	arm64/vuaot/VuAotMvuTrace.cpp
+	arm64/vuaot/VuAotPersist.cpp
+	arm64/vuaot/VuAotPipe.cpp
+	arm64/vuaot/VuAotTier.cpp
+	arm64/vuaot/VuAotRegion.cpp
+	x86/iR5900Analysis.cpp  # arch-neutral EE instruction-liveness analysis, shared with the x86 build
 	)
 
 set(pcsx2arm64Headers
 	arm64/AsmHelpers.h
+	arm64/VuFmacFlags-arm64.h
+	arm64/EeFpuModelCall-arm64.h
+	arm64/iCore-arm64.h
+	arm64/iR3000A-arm64.h
+	arm64/iR5900-arm64.h
+	arm64/iR5900Analysis.h
+	arm64/microVU-arm64.h
+	arm64/microVU_Persist-arm64.h
+	arm64/microVU_Persist-arm64.inl
+	arm64/microVU_ProgCache-arm64.h
+	arm64/microVU_ProgCache-arm64.inl
+	arm64/microVU_Misc-arm64.h
 )
 
 # These ones benefit a lot from LTO
@@ -1242,6 +1332,11 @@ target_include_directories(PCSX2_FLAGS INTERFACE
 	"${CMAKE_BINARY_DIR}/common/include"
 	"${FFMPEG_INCLUDE_DIRS}"
 )
+
+# The EE/VU FP model needs each rounding step kept distinct: -ffp-contract=fast
+# would fuse `fs*ft` + accumulate into a single-rounded fmadd and hide the EE
+# multiplier's guard-bit defect (armsx2 pins this on MSUBA corpus cases 567/1130).
+set_source_files_properties(EeFpuModel.cpp VUops.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 set_source_files_properties(PrecompiledHeader.cpp PROPERTIES HEADER_FILE_ONLY TRUE)
 if(COMMAND target_precompile_headers)

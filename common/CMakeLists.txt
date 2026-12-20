@@ -168,10 +168,14 @@ else()
 	)
 	target_link_libraries(common PRIVATE
 		${DBUS_LINK_LIBRARIES}
-		X11::X11
-		X11::Xrandr
-		X11::Xi
 	)
+	if(X11_API)
+		target_link_libraries(common PRIVATE
+			X11::X11
+			X11::Xrandr
+			X11::Xi
+		)
+	endif()
 	if(USE_BACKTRACE)
 		target_compile_definitions(common PRIVATE "HAS_LIBBACKTRACE=1")
 		target_link_libraries(common PRIVATE libbacktrace::libbacktrace)
@@ -184,8 +188,9 @@ if(USE_VTUNE)
 	target_link_libraries(common PUBLIC Vtune::Vtune)
 endif()
 
-if (USE_GCC AND CMAKE_INTERPROCEDURAL_OPTIMIZATION)
-	# GCC LTO doesn't work with asm statements
+if (USE_GCC)
+	# GCC LTO doesn't work with asm statements. Unconditional: -flto can also
+	# arrive through the toolchain flags (buildroot), not only through IPO.
 	set_source_files_properties(FastJmp.cpp PROPERTIES COMPILE_FLAGS -fno-lto)
 endif()
 
