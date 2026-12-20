@@ -91,12 +91,13 @@
 
 #include "fmt/format.h"
 
-// MTVU and the SPU2 mixing thread: they relieve the EE thread on desktop CPUs, MTVU loses on RPi5.
-#if defined(__aarch64__)
-static constexpr const char* THREADED_DEFAULT = "disabled";
-#else
-static constexpr const char* THREADED_DEFAULT = "enabled";
-#endif
+// MTVU, the SPU2 mixing thread and the CHD read-ahead each want a core of their own: on by default
+// from 6 hardware threads, off below (the RPi5 has 4, and MTVU loses there).
+static const char* ThreadedDefault()
+{
+	static const char* const value = std::thread::hardware_concurrency() >= 6 ? "enabled" : "disabled";
+	return value;
+}
 
 
 namespace LibretroHost
@@ -656,11 +657,11 @@ void LibretroHost::RegisterCoreOptions()
 			{{"disabled", "Disabled (Default)"}, {"enabled", "Enabled (use RT copy)"}, {nullptr, nullptr}},
 			"disabled"},
 		{"pcsx2_mtvu", "MTVU (Multi-Threaded VU1)", nullptr,
-			"Runs VU1 on its own thread. Helps on desktop-class CPUs (amd64 build). Measured "
-			"slightly SLOWER on RPi5, where the EE thread is already the bottleneck and the "
-			"extra sync costs more than it saves. Applies on the fly.",
+			"Runs VU1 on its own thread. Helps on desktop-class CPUs. Measured slightly SLOWER on "
+			"RPi5, where the EE thread is already the bottleneck and the extra sync costs more than "
+			"it saves. On by default from 6 hardware threads. Applies on the fly.",
 			nullptr, "performance",
-			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, THREADED_DEFAULT},
+			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, ThreadedDefault()},
 		{"pcsx2_gamedb_perf", "Per-Game Performance Profile (GameDB)", nullptr,
 			"Applies the speedHacks block of the game's GameIndex.yaml entry (EE cycle skip, VU1 AOT, "
 			"MTVU...) on top of the options below. Disable to run every game with the options as set "
@@ -677,9 +678,9 @@ void LibretroHost::RegisterCoreOptions()
 		{"pcsx2_spu2_thread", "SPU2 Mixing Thread", nullptr,
 			"Mixes the sound on its own thread instead of inside the EE's event test, with the same "
 			"samples. Sound interrupts and DMA completions reach the IOP slightly later. Needs a "
-			"spare core.",
+			"spare core: on by default from 6 hardware threads.",
 			nullptr, "performance",
-			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, THREADED_DEFAULT},
+			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, ThreadedDefault()},
 		{"pcsx2_fast_cdvd", "Fast CDVD", nullptr,
 			"Removes the emulated DVD seek/read delays. Shortens loads and menu/character-select "
 			"asset streaming; a few titles depend on real disc timing (leave disabled if a game "
@@ -689,9 +690,10 @@ void LibretroHost::RegisterCoreOptions()
 		{"pcsx2_chd_readahead", "CHD Read-Ahead (Arcade)", nullptr,
 			"Decompresses the arcade disc image's next blocks on a second thread, so a load in the "
 			"middle of a scene does not stall the emulation. Helps most with LZMA-compressed CHDs. "
-			"Same data, needs a spare core. Applies when the game starts.",
+			"Same data, needs a spare core: on by default from 6 hardware threads. Applies when the "
+			"game starts.",
 			nullptr, "performance",
-			{{"disabled", "Disabled (Default)"}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
+			{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, ThreadedDefault()},
 		{"pcsx2_perf_log", "Performance Log", nullptr,
 			"Print the per-thread load line (fps | EE GS GSB VU | GPU) to the frontend log every ~5s. "
 			"The bench/tuning workflow reads these lines; costs nothing measurable.",
@@ -865,9 +867,9 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "EECycleRate", get_int_option("pcsx2_ee_cycle_rate", "0"));
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "EECycleSkip", get_int_option("pcsx2_ee_cycle_skip", "0"));
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "vuThread",
-		std::strcmp(get_option("pcsx2_mtvu", THREADED_DEFAULT), "enabled") == 0);
+		std::strcmp(get_option("pcsx2_mtvu", ThreadedDefault()), "enabled") == 0);
 	s_settings_interface.SetBoolValue("SPU2/Output", "ThreadedMixing",
-		std::strcmp(get_option("pcsx2_spu2_thread", THREADED_DEFAULT), "enabled") == 0);
+		std::strcmp(get_option("pcsx2_spu2_thread", ThreadedDefault()), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore", "EnableGameDBSpeedHacks",
 		std::strcmp(get_option("pcsx2_gamedb_perf", "disabled"), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot",
@@ -881,7 +883,7 @@ void LibretroHost::ReadCoreOptions(bool startup)
 	const char* perf_log_env = std::getenv("PCSX2_PERF_LOG");
 	s_settings_interface.SetBoolValue("EmuCore/GS", "OsdShowGPU",
 		perf_log_on || (perf_log_env && perf_log_env[0] == '1' && perf_log_env[1] == '\0'));
-	ACATA::SetChdReadahead(std::strcmp(get_option("pcsx2_chd_readahead", "disabled"), "enabled") == 0);
+	ACATA::SetChdReadahead(std::strcmp(get_option("pcsx2_chd_readahead", ThreadedDefault()), "enabled") == 0);
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "fastCDVD",
 		std::strcmp(get_option("pcsx2_fast_cdvd", "disabled"), "enabled") == 0);
 	s_settings_interface.SetIntValue("EmuCore/GS", "texture_preloading",
