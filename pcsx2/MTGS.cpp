@@ -10,10 +10,12 @@
 #include "VMManager.h"
 
 #include "common/FPControl.h"
+#include "common/HostSys.h"
 #include "common/ScopedGuard.h"
 #include "common/StringUtil.h"
 #include "common/WrappedMemCopy.h"
 
+#include <algorithm>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -70,18 +72,27 @@ namespace MTGS
 
 	// These vars maintain instance data for sending Data Packets.
 	// Only one data packet can be constructed and uploaded at a time.
+	// EE-private packet state: keep it off the s_WritePos line the GS thread polls.
+	// EE-side stale copy of s_ReadPos. The GS thread rewrites s_ReadPos at
+	// every packet it retires, so loading it in GenericStall made every packet
+	// sent a cross-core miss. The reader never passes the writer, so a stale
+	// value only under-estimates the free room: GenericStall tests it first
+	// and reloads the real one when it does not prove enough space.
+	alignas(__cachelinesize) static unsigned int s_CachedReadPos;
 	static u32 s_packet_startpos; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_size; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_writepos; // index of the data location in the ringbuffer.
 
-	static std::atomic<bool> s_SignalRingEnable;
+	// Read by the GS thread on every packet (ThreadEntryPoint); written rarely by the
+	// EE. On its own line so the EE's per-packet writes above do not bounce it.
+	alignas(__cachelinesize) static std::atomic<bool> s_SignalRingEnable;
 	static std::atomic<int> s_SignalRingPosition;
 
 	static std::atomic<int> s_QueuedFrameCount;
 	static std::atomic<bool> s_VsyncSignalListener;
 
 	static std::mutex s_mtx_RingBufferBusy2; // Gets released on semaXGkick waiting...
-	static Threading::WorkSema s_sem_event;
+	alignas(__cachelinesize) static Threading::WorkSema s_sem_event;
 	static Threading::UserspaceSemaphore s_sem_OnRingReset;
 	static Threading::UserspaceSemaphore s_sem_Vsync;
 
@@ -208,6 +219,7 @@ void MTGS::ResetGS(bool hardware_reset)
 	if (hardware_reset)
 	{
 		s_ReadPos = s_WritePos.load();
+		s_CachedReadPos = s_ReadPos.load();
 		s_QueuedFrameCount = 0;
 		s_VsyncSignalListener = 0;
 	}
@@ -271,14 +283,52 @@ void MTGS::PostVsyncStart(bool registers_written)
 	// If those are needed back, it's better to increase the VsyncQueueSize via PCSX_vm.ini.
 	// (The Xenosaga engine is known to run into this, due to it throwing bulks of data in one frame followed by 2 empty frames.)
 
-	if ((s_QueuedFrameCount.fetch_add(1) < EmuConfig.GS.VsyncQueueSize) /*|| (!EmuConfig.GS.VsyncEnable && !EmuConfig.GS.FrameLimitEnable)*/)
+	const int qfc_before = s_QueuedFrameCount.fetch_add(1);
+	if ((qfc_before < EmuConfig.GS.VsyncQueueSize) /*|| (!EmuConfig.GS.VsyncEnable && !EmuConfig.GS.FrameLimitEnable)*/)
 		return;
 
 	s_VsyncSignalListener.store(true, std::memory_order_release);
-	//Console.WriteLn( Color_Blue, "(EEcore Sleep) Vsync\t\tringpos=0x%06x, writepos=0x%06x", m_ReadPos.load(), m_WritePos.load() );
-
 	s_sem_Vsync.Wait();
 }
+
+/// GS thread only: the last packet it served answered a GS-to-EE read, so it may spin for the next one.
+static bool s_read_fifo_served = false;
+
+namespace
+{
+	/// Whether spinning for the other side of a GS-to-EE read is paying, learnt from what it has
+	/// been doing. A spin is bounded: WorkSema spins up to SPIN_TIME_NS (50 us) in WFE, which the
+	/// architecture timer's event stream ends at most ~100 us later, and then sleeps. One that ran
+	/// out (the answer was a long GPU wait, or both threads share a core so the other could not run)
+	/// counts against spinning, an answer inside the window for it; while the count is negative the
+	/// side sleeps at once and only every 32nd wait spins, to notice when spinning pays again.
+	class ReadSpinLearner
+	{
+	public:
+		bool ShouldSpin()
+		{
+			if (m_score >= 0)
+				return true;
+			if (++m_skipped < 32)
+				return false;
+			m_skipped = 0;
+			return true;
+		}
+
+		void Record(u64 waited_ticks)
+		{
+			const u64 waited_ns = waited_ticks * 1000000000ull / GetTickFrequency();
+			m_score = (waited_ns <= SPIN_TIME_NS) ? std::min(m_score + 1, 8) : std::max(m_score - 2, -8);
+		}
+
+	private:
+		int m_score = 0;
+		u32 m_skipped = 0;
+	};
+
+	ReadSpinLearner s_ee_read_spin; // EE thread
+	ReadSpinLearner s_gs_read_spin; // GS thread
+} // namespace
 
 void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 {
@@ -293,7 +343,23 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	}
 
 	SendPointerPacket(Command::InitAndReadFIFO, qwc, mem);
-	WaitGS(false, false, false);
+
+	// The answer usually comes back within tens of microseconds, and games that read GS memory read it
+	// in bursts (SOCOM II probes 179 positions a frame, The Punisher 18): spin for it before sleeping,
+	// as the GS thread does for the next packet after serving one (s_read_fifo_served). Sleeping on
+	// both sides turned every read into two kernel wake-ups. Bounded and learnt (ReadSpinLearner).
+	SetEvent();
+	if (s_ee_read_spin.ShouldSpin())
+	{
+		const u64 spin_begin = GetCPUTicks();
+		if (!s_sem_event.WaitForEmptyWithSpin())
+			pxFailRel("MTGS Thread Died");
+		s_ee_read_spin.Record(GetCPUTicks() - spin_begin);
+	}
+	else if (!s_sem_event.WaitForEmpty())
+	{
+		pxFailRel("MTGS Thread Died");
+	}
 }
 
 union PacketTagType
@@ -335,7 +401,20 @@ void MTGS::MainLoop()
 		else
 		{
 			mtvu_lock.unlock();
-			s_sem_event.WaitForWork();
+			// After serving a GS-to-EE read the next request of a burst is usually tens of
+			// microseconds away: spin for it before sleeping (see InitAndReadFIFO).
+			if (s_read_fifo_served && s_gs_read_spin.ShouldSpin())
+			{
+				s_read_fifo_served = false;
+				const u64 spin_begin = GetCPUTicks();
+				s_sem_event.WaitForWorkWithSpin();
+				s_gs_read_spin.Record(GetCPUTicks() - spin_begin);
+			}
+			else
+			{
+				s_read_fifo_served = false;
+				s_sem_event.WaitForWork();
+			}
 			mtvu_lock.lock();
 		}
 
@@ -376,6 +455,10 @@ void MTGS::MainLoop()
 					uint datapos = (local_ReadPos + 1) & RingBufferMask;
 					const int qsize = tag.data[0];
 					const u128* data = &RingBuffer[datapos];
+					// First tag + registers of the packet: the GS-side loops prefetch from the
+					// second line on, this covers the cold first lines.
+					__builtin_prefetch(data, 0, 0);
+					__builtin_prefetch(reinterpret_cast<const char*>(data) + 64, 0, 0);
 
 					MTGS_LOG("(MTGS Packet Read) ringtype=P1, qwc=%u", qsize);
 
@@ -401,6 +484,10 @@ void MTGS::MainLoop()
 					uint datapos = (local_ReadPos + 1) & RingBufferMask;
 					const int qsize = tag.data[0];
 					const u128* data = &RingBuffer[datapos];
+					// First tag + registers of the packet: the GS-side loops prefetch from the
+					// second line on, this covers the cold first lines.
+					__builtin_prefetch(data, 0, 0);
+					__builtin_prefetch(reinterpret_cast<const char*>(data) + 64, 0, 0);
 
 					MTGS_LOG("(MTGS Packet Read) ringtype=P2, qwc=%u", qsize);
 
@@ -426,6 +513,10 @@ void MTGS::MainLoop()
 					uint datapos = (local_ReadPos + 1) & RingBufferMask;
 					const int qsize = tag.data[0];
 					const u128* data = &RingBuffer[datapos];
+					// First tag + registers of the packet: the GS-side loops prefetch from the
+					// second line on, this covers the cold first lines.
+					__builtin_prefetch(data, 0, 0);
+					__builtin_prefetch(reinterpret_cast<const char*>(data) + 64, 0, 0);
 
 					MTGS_LOG("(MTGS Packet Read) ringtype=P3, qwc=%u", qsize);
 
@@ -544,6 +635,7 @@ void MTGS::MainLoop()
 						case Command::InitAndReadFIFO:
 							MTGS_LOG("(MTGS Packet Read) ringtype=Fifo2, size=%d", tag.data[0]);
 							GSInitAndReadFIFO((u8*)tag.pointer, tag.data[0]);
+							s_read_fifo_served = true;
 							break;
 
 #ifdef PCSX2_DEVBUILD
@@ -561,6 +653,9 @@ void MTGS::MainLoop()
 			}
 
 			uint newringpos = (s_ReadPos.load(std::memory_order_relaxed) + ringposinc) & RingBufferMask;
+			// The next packet tag sits on a line the EE wrote: pull it now so the
+			// switch at the top of the loop does not stall on it.
+			__builtin_prefetch(&RingBuffer[newringpos], 0, 0);
 
 			if (IsDevBuild && EmuConfig.GS.SynchronousMTGS) [[unlikely]]
 			{
@@ -603,6 +698,7 @@ void MTGS::MainLoop()
 
 	// Unblock any threads in WaitGS in case MTGS gets cancelled while still processing work
 	s_ReadPos.store(s_WritePos.load(std::memory_order_acquire), std::memory_order_relaxed);
+	s_CachedReadPos = s_ReadPos.load(std::memory_order_relaxed);
 	s_sem_event.Kill();
 }
 
@@ -718,7 +814,7 @@ void MTGS::GenericStall(uint size)
 	// But if not then we need to make sure the readpos is outside the scope of
 	// the block about to be written (writepos + size)
 
-	uint readpos = s_ReadPos.load(std::memory_order_acquire);
+	uint readpos = s_CachedReadPos;
 	uint freeroom;
 
 	if (writepos < readpos)
@@ -728,6 +824,19 @@ void MTGS::GenericStall(uint size)
 
 	if (freeroom <= size)
 	{
+		readpos = s_CachedReadPos = s_ReadPos.load(std::memory_order_acquire);
+		if (writepos < readpos)
+			freeroom = readpos - writepos;
+		else
+			freeroom = RingBufferSize - (writepos - readpos);
+	}
+
+	if (freeroom <= size)
+	{
+		static u32 s_stall_log_count = 0;
+		if (++s_stall_log_count <= 5 || (s_stall_log_count % 20) == 0)
+			Console.WriteLn("MTGS: GenericStall #%u: ring full (write=%u read=%u free=%u need=%u)", s_stall_log_count, writepos, readpos, freeroom, size);
+
 		// writepos will overlap readpos if we commit the data, so we need to wait until
 		// readpos is out past the end of the future write pos, or until it wraps around
 		// (in which case writepos will be >= readpos).
@@ -788,6 +897,8 @@ void MTGS::GenericStall(uint size)
 					break;
 			}
 		}
+
+		s_CachedReadPos = readpos;
 	}
 }
 
