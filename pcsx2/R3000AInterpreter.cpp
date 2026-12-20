@@ -10,6 +10,7 @@
 #include "DebugTools/Breakpoints.h"
 #include "IopBios.h"
 #include "IopHw.h"
+#include "IopThread/EeBridge.h"
 
 using namespace R3000A;
 
@@ -133,8 +134,7 @@ void psxBreakpoint(bool memcheck)
 	}
 
 	CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_IOP);
-	VMManager::SetPaused(true);
-	Cpu->ExitExecution();
+	EeBridge::RequestPause();
 }
 
 void psxMemcheck(u32 op, u32 bits, bool store)
@@ -247,7 +247,7 @@ static void doBranch(s32 tar) {
 	}
 
 	// Override the memory size argument to IOPBOOT
-	if(tar == 0xbfc4a000) {
+	if(static_cast<u32>(tar) == 0xbfc4a000) {
 		psxRegs.GPR.n.a0 = Ps2MemSize::ExposedIopRam >> 20;
 	}
 
@@ -259,6 +259,11 @@ static void doBranch(s32 tar) {
 	psxRegs.pc = branchPC;
 
 	iopEventTest();
+}
+
+void iopExecuteOneInst()
+{
+	execI();
 }
 
 static void intReserve() {

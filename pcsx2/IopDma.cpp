@@ -11,6 +11,8 @@
 
 #include "Sif.h"
 #include "IopMem.h"
+#include "IopThread/EeBridge.h"
+#include "IopThread/OwnerAsserts.h"
 #include "DEV9/DEV9.h"
 
 using namespace R3000A;
@@ -57,6 +59,8 @@ static void psxDmaGeneric(u32 madr, u32 bcr, u32 chcr, u32 spuCore)
 
 void psxDma4(u32 madr, u32 bcr, u32 chcr) // SPU2's Core 0
 {
+	IOP_SIDE_ASSERT();
+
 	psxDmaGeneric(madr, bcr, chcr, 0);
 }
 
@@ -83,6 +87,8 @@ void spu2DMA4Irq()
 
 void psxDma7(u32 madr, u32 bcr, u32 chcr) // SPU2's Core 1
 {
+	IOP_SIDE_ASSERT();
+
 	psxDmaGeneric(madr, bcr, chcr, 1);
 }
 
@@ -109,6 +115,8 @@ void spu2DMA7Irq()
 #ifndef DISABLE_PSX_GPU_DMAS
 void psxDma2(u32 madr, u32 bcr, u32 chcr) // GPU
 {
+	IOP_SIDE_ASSERT();
+
 	//DevCon.Warning("SIF2 IOP CHCR = %x MADR = %x BCR = %x first 16bits %x", chcr, madr, bcr, iopMemRead16(madr));
 	sif2.iop.busy = true;
 	sif2.iop.end = false;
@@ -120,6 +128,8 @@ void psxDma2(u32 madr, u32 bcr, u32 chcr) // GPU
 
 void psxDma6(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
+
 	u32* mem = (u32*)iopPhysMem(madr);
 
 	PSXDMA_LOG("*** DMA 6 - OT *** %lx addr = %lx size = %lx", chcr, madr, bcr);
@@ -146,6 +156,7 @@ void psxDma6(u32 madr, u32 bcr, u32 chcr)
 
 void psxDma8(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
 	const int size = (bcr >> 16) * (bcr & 0xFFFF) * 8;
 
 	switch (chcr & 0x01000201)
@@ -175,12 +186,14 @@ void psxDMA8Interrupt()
 
 void psxDma9(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
+
 	SIF_LOG("IOP: dmaSIF0 chcr = %lx, madr = %lx, bcr = %lx, tadr = %lx", chcr, madr, bcr, HW_DMA9_TADR);
 
 	sif0.iop.busy = true;
 	sif0.iop.end = false;
 
-	SIF0Dma();
+	EeBridge::Sif0Pump();
 
 	// Clear dma9 busy now so each queued sceSifSetDma re-kicks & reads the reused bounce fresh (else movie corrupts).
 	if (!sif0.iop.busy)
@@ -189,16 +202,20 @@ void psxDma9(u32 madr, u32 bcr, u32 chcr)
 
 void psxDma10(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
+
 	SIF_LOG("IOP: dmaSIF1 chcr = %lx, madr = %lx, bcr = %lx", chcr, madr, bcr);
 
 	sif1.iop.busy = true;
 	sif1.iop.end = false;
 
-	SIF1Dma();
+	EeBridge::Sif1Pump();
 }
 
 void psxDma11(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
+
 	unsigned int i, j;
 	int size = (bcr >> 16) * (bcr & 0xffff);
 	PSXDMA_LOG("*** DMA 11 - SIO2 in *** %lx addr = %lx size = %lx", chcr, madr, bcr);
@@ -236,6 +253,8 @@ void psxDMA11Interrupt()
 
 void psxDma12(u32 madr, u32 bcr, u32 chcr)
 {
+	IOP_SIDE_ASSERT();
+
 	int size = ((bcr >> 16) * (bcr & 0xFFFF)) * 4;
 	PSXDMA_LOG("*** DMA 12 - SIO2 out *** %lx addr = %lx size = %lx", chcr, madr, size);
 

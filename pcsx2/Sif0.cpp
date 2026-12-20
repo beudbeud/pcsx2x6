@@ -7,6 +7,9 @@
 #include "Common.h"
 #include "Sif.h"
 #include "IopHw.h"
+#include "IopThread/IopBridge.h"
+#include "IopThread/OwnerAsserts.h"
+#include "IopThread/SharedWord.h"
 
 _sif sif0;
 
@@ -283,10 +286,53 @@ static __fi void HandleIOPTransfer()
 
 static __fi void Sif0End()
 {
-	psHu32(SBUS_F240) &= ~0x20;
-	psHu32(SBUS_F240) &= ~0x2000;
+	// Both bits in one step: the other side changes this register too.
+	SharedWord::FetchAnd(psHu32(SBUS_F240), ~(0x20u | 0x2000u));
 
 	DMA_LOG("SIF0 DMA End");
+}
+
+// One pass of the IOP side of the pump: first the junk words that fill out the quadword the last
+// packet ended in (written whenever the IOP has nothing left of that packet and the FIFO has room, busy
+// or not), then, if the IOP side is busy and can move, one step of its transfer. Returns whether the
+// transfer step ran; the junk write does not count.
+static __fi bool Sif0IopStep()
+{
+	IOP_SIDE_ASSERT();
+
+	if (sif0.iop.counter == 0 && sif0.iop.writeJunk && sif0.fifo.sif_free() >= sif0.iop.writeJunk)
+	{
+		SIF_LOG("Writing Junk %d", sif0.iop.writeJunk);
+		sif0.fifo.writeJunk(sif0.iop.writeJunk);
+		sif0.iop.writeJunk = 0;
+	}
+
+	if (sif0.iop.busy)
+	{
+		if(sif0.fifo.sif_free() > 0 || (sif0.iop.end && sif0.iop.counter == 0))
+		{
+			HandleIOPTransfer();
+			return true;
+		}
+	}
+	return false;
+}
+
+// One pass of the EE side of the pump: if the EE side is busy and can move, one step of its transfer.
+// Returns whether the step ran.
+static __fi bool Sif0EeStep()
+{
+	EE_SIDE_ASSERT();
+
+	if (sif0.ee.busy)
+	{
+		if(sif0.fifo.size >= 4 || (sif0.ee.end && sif0ch.qwc == 0))
+		{
+			HandleEETransfer();
+			return true;
+		}
+	}
+	return false;
 }
 
 // Transfer IOP to EE, putting data in the fifo as an intermediate step.
@@ -350,7 +396,7 @@ __fi void dmaSIF0()
 	}
 
 	//if(sif0ch.chcr.MOD == CHAIN_MODE && sif0ch.qwc > 0) DevCon.Warning(L"SIF0 QWC on Chain CHCR " + sif0ch.chcr.desc());
-	psHu32(SBUS_F240) |= 0x2000;
+	SharedWord::FetchOr(psHu32(SBUS_F240), 0x2000u);
 	sif0.ee.busy = true;
 
 	// Okay, this here is needed currently (r3644).
@@ -365,6 +411,6 @@ __fi void dmaSIF0()
 	// Legend of Legaia doesn't throw a warning either :)
 	sif0.ee.end = false;
 	CPU_SET_DMASTALL(DMAC_SIF0, false);
-	SIF0Dma();
+	IopBridge::Sif0Pump();
 
 }
