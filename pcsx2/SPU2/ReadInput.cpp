@@ -7,6 +7,7 @@
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
 #include "SPU2/spu2.h"
+#include "SPU2/spu2thread.h"
 
 // Core 0 Input is "SPDIF mode" - Source audio is AC3 compressed.
 
@@ -45,10 +46,7 @@ StereoOut32 V_Core::ReadInput_HiFi()
 		// Tom & Jerry War of the Whiskers is one such game, the music will skip
 		if (!InputDataTransferred && !InputDataLeft)
 		{
-			if (Index == 0)
-				spu2DMA4Irq();
-			else
-				spu2DMA7Irq();
+			SPU2Thread::RaiseDmaIrq(Index);
 		}
 	}
 
@@ -86,7 +84,8 @@ StereoOut32 V_Core::ReadInput_HiFi()
 
 StereoOut32 V_Core::ReadInput()
 {
-	StereoOut32 retval;
+	// Bypass mode below leaves this untouched: the input is silence, not whatever the caller's registers held.
+	StereoOut32 retval(0, 0);
 	u16 ReadIndex = OutPos;
 
 	for (int i = 0; i < 2; i++)
@@ -117,10 +116,7 @@ StereoOut32 V_Core::ReadInput()
 		// Tom & Jerry War of the Whiskers is one such game, the music will skip
 		if (!InputDataTransferred && !InputDataLeft)
 		{
-			if (Index == 0)
-				spu2DMA4Irq();
-			else
-				spu2DMA7Irq();
+			SPU2Thread::RaiseDmaIrq(Index);
 		}
 	}
 

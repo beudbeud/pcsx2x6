@@ -17,6 +17,7 @@
 #include "SPU2/Dma.h"
 #include "SPU2/regs.h"
 #include "SPU2/spu2.h"
+#include "SPU2/spu2thread.h"
 
 #include "common/Console.h"
 
@@ -48,7 +49,7 @@ void SetIrqCall(int core)
 	if (!(Spdif.Info & (4 << core)) && Cores[core].IRQEnable)
 	{
 		Spdif.Info |= (4 << core);
-		spu2Irq();
+		SPU2Thread::RaiseIrq();
 	}
 }
 
@@ -236,6 +237,13 @@ void V_Voice::Stop()
 
 __forceinline void CounterUpdate(u32 DMAICounter)
 {
+	// The IOP scheduler is EE-thread state: from the mixing worker, post the
+	// request and let SPU2async re-arm it (within one IOP event slot).
+	if (SPU2Thread::OnWorker())
+	{
+		SPU2Thread::RequestCounterUpdate(DMAICounter);
+		return;
+	}
 	if (((psxCounters[6].startCycle + psxCounters[6].deltaCycles) - psxRegs.cycle) > (u32)DMAICounter)
 	{
 		psxCounters[6].startCycle = psxRegs.cycle;
@@ -253,11 +261,12 @@ __forceinline void CheckDMAProgress(int cid)
 	V_Core& core = Cores[cid];
 	int adma_cbit = 1 << cid;
 
-	if (core.DMAICounter > 0 && (psxRegs.cycle - core.LastClock) > 0)
+	const u64 now = SPU2Thread::Now();
+	if (core.DMAICounter > 0 && (now - core.LastClock) > 0)
 	{
-		const u32 amt = std::min<u64>(psxRegs.cycle - core.LastClock, (u32)core.DMAICounter);
+		const u32 amt = std::min<u64>(now - core.LastClock, (u32)core.DMAICounter);
 		core.DMAICounter -= amt;
-		core.LastClock = psxRegs.cycle;
+		core.LastClock = now;
 
 		if (!core.AdmaInProgress)
 		{
@@ -282,7 +291,7 @@ __forceinline void CheckDMAProgress(int cid)
 				if (!(Spdif.Info & (4 << i)) && Cores[i].IRQEnable)
 				{
 					Spdif.Info |= (4 << i);
-					spu2Irq();
+					SPU2Thread::RaiseIrq();
 				}
 			}
 		}
@@ -300,13 +309,13 @@ __forceinline void CheckDMAProgress(int cid)
 			if (cid == 0)
 			{
 				HW_DMA4_MADR = HW_DMA4_TADR;
-				spu2DMA4Irq();
+				SPU2Thread::RaiseDmaIrq(0);
 			}
 
 			if (cid == 1)
 			{
 				HW_DMA7_MADR = HW_DMA7_TADR;
-				spu2DMA7Irq();
+				SPU2Thread::RaiseDmaIrq(1);
 			}
 		}
 	}
@@ -315,7 +324,7 @@ __forceinline void CheckDMAProgress(int cid)
 static uint TickInterval = 768;
 static constexpr int SanityInterval = 4800;
 
-__forceinline void TimeUpdate(u32 cClocks)
+__forceinline void TimeUpdate(u64 cClocks)
 {
 	u32 dClocks = cClocks - lClocks;
 
@@ -583,7 +592,7 @@ void V_Core::WriteRegPS1(u32 mem, u16 value)
 				if (Cores[0].IRQEnable && (Cores[0].IRQA <= Cores[0].ActiveTSA))
 				{
 					SetIrqCall(0);
-					spu2Irq();
+					SPU2Thread::RaiseIrq();
 				}
 				DmaWrite(value);
 				show = false;

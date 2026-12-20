@@ -1,16 +1,23 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <cstdio>
+#include <cstdlib>
 #include "SPU2/spu2.h"
+#include "SPU2/spu2thread.h"
 #include "SPU2/defs.h"
 #include "SPU2/Debug.h"
 #include "SPU2/Dma.h"
 #include "Common.h"
 #include "Host/AudioStream.h"
+#include "Host/AudioStreamTypes.h"
 #include "Host.h"
 #include "GS/GSCapture.h"
 #include "MTGS.h"
 #include "R3000A.h"
+#include "IopThread/IopThreadVm.h"
+#include "IopThread/OwnerAsserts.h"
+#include "Common.h"
 #include "VMManager.h"
 
 #include "common/Error.h"
@@ -31,6 +38,8 @@ static bool s_audio_capture_active = false;
 static bool s_psxmode = false;
 static bool s_output_muted = false;
 
+std::unique_ptr<AudioStream> (*SPU2::CustomOutputStreamFactory)(u32 sample_rate, const AudioStreamParameters& parameters) = nullptr;
+
 static std::unique_ptr<AudioStream> s_output_stream;
 static std::array<float, AudioStream::CHUNK_SIZE * 2> s_current_chunk;
 static u32 s_current_chunk_pos;
@@ -49,9 +58,26 @@ u32 SPU2::GetConsoleSampleRate()
 // --------------------------------------------------------------------------------------
 
 
+// Brings the SPU2 to the current IOP cycle before its state is read in place. With the worker on, the
+// worker mixes up to it: mixing here could end a DMA, which queues a command that wakes the worker
+// while this thread is still using the state.
+static void SyncForRead()
+{
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::PushTarget(psxRegs.cycle, true);
+		SPU2Thread::Drain();
+	}
+	else
+	{
+		TimeUpdate(psxRegs.cycle);
+	}
+}
+
 void SPU2readDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 {
-	TimeUpdate(psxRegs.cycle);
+	IOP_SIDE_ASSERT();
+	SyncForRead();
 
 	SPU2::FileLog("[%10d] SPU2 readDMA4Mem size %x\n", Cycles, size << 1);
 	Cores[0].DoDMAread(pMem, size);
@@ -59,6 +85,12 @@ void SPU2readDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 
 void SPU2writeDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 {
+	IOP_SIDE_ASSERT();
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::PushDMAWrite(0, pMem, size, psxRegs.cycle);
+		return;
+	}
 	TimeUpdate(psxRegs.cycle);
 
 	SPU2::FileLog("[%10d] SPU2 writeDMA4Mem size %x at address %x\n", Cycles, size << 1, Cores[0].TSA);
@@ -68,6 +100,11 @@ void SPU2writeDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 
 void SPU2interruptDMA4()
 {
+	if (SPU2Thread::Enabled() && !SPU2Thread::OnWorker())
+	{
+		SPU2Thread::PushDMAInterrupt(0, psxRegs.cycle);
+		return;
+	}
 	SPU2::FileLog("[%10d] SPU2 interruptDMA4\n", Cycles);
 	if (Cores[0].DmaMode)
 		Cores[0].Regs.STATX |= 0x80;
@@ -77,6 +114,11 @@ void SPU2interruptDMA4()
 
 void SPU2interruptDMA7()
 {
+	if (SPU2Thread::Enabled() && !SPU2Thread::OnWorker())
+	{
+		SPU2Thread::PushDMAInterrupt(1, psxRegs.cycle);
+		return;
+	}
 	SPU2::FileLog("[%10d] SPU2 interruptDMA7\n", Cycles);
 	if (Cores[1].DmaMode)
 		Cores[1].Regs.STATX |= 0x80;
@@ -86,7 +128,8 @@ void SPU2interruptDMA7()
 
 void SPU2readDMA7Mem(u16* pMem, u32 size)
 {
-	TimeUpdate(psxRegs.cycle);
+	IOP_SIDE_ASSERT();
+	SyncForRead();
 
 	SPU2::FileLog("[%10d] SPU2 readDMA7Mem size %x\n", Cycles, size << 1);
 	Cores[1].DoDMAread(pMem, size);
@@ -94,6 +137,12 @@ void SPU2readDMA7Mem(u16* pMem, u32 size)
 
 void SPU2writeDMA7Mem(u16* pMem, u32 size)
 {
+	IOP_SIDE_ASSERT();
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::PushDMAWrite(1, pMem, size, psxRegs.cycle);
+		return;
+	}
 	TimeUpdate(psxRegs.cycle);
 
 	SPU2::FileLog("[%10d] SPU2 writeDMA7Mem size %x at address %x\n", Cycles, size << 1, Cores[1].TSA);
@@ -103,6 +152,8 @@ void SPU2writeDMA7Mem(u16* pMem, u32 size)
 
 void SPU2::CreateOutputStream()
 {
+	// The stream the IOP thread writes is replaced: the CPU thread holds the IOP (IOP thread design 8.10).
+	IOP_SIDE_ASSERT();
 	// Initialize volume and mute settings on new session.
 	if (!s_output_stream)
 	{
@@ -117,9 +168,13 @@ void SPU2::CreateOutputStream()
 	const u32 sample_rate = GetConsoleSampleRate();
 	s_output_stream.reset();
 
+	if (CustomOutputStreamFactory)
+		s_output_stream = CustomOutputStreamFactory(sample_rate, EmuConfig.SPU2.StreamParameters);
+
 	Error error;
-	s_output_stream = AudioStream::CreateStream(EmuConfig.SPU2.Backend, sample_rate, EmuConfig.SPU2.StreamParameters,
-		EmuConfig.SPU2.DriverName.c_str(), EmuConfig.SPU2.DeviceName.c_str(), EmuConfig.SPU2.SyncMode, &error);
+	if (!s_output_stream)
+		s_output_stream = AudioStream::CreateStream(EmuConfig.SPU2.Backend, sample_rate, EmuConfig.SPU2.StreamParameters,
+			EmuConfig.SPU2.DriverName.c_str(), EmuConfig.SPU2.DeviceName.c_str(), EmuConfig.SPU2.SyncMode, &error);
 	if (!s_output_stream)
 	{
 		Host::ReportErrorAsync("Error",
@@ -152,12 +207,21 @@ void SPU2::UpdateSampleRate()
 
 u32 SPU2::GetOutputVolume()
 {
-	return s_output_stream->GetOutputVolume();
+	return s_output_stream ? s_output_stream->GetOutputVolume() : 0;
 }
 
 void SPU2::SetOutputVolume(u32 volume)
 {
-	s_output_stream->SetOutputVolume(volume);
+	// The Android JNI setters call this from their own thread with no hold; the design leaves that race (8.10),
+	// and this assert reports it in a Devel build running Lockstep.
+	IOP_SIDE_ASSERT();
+	if (VMManager::GetTargetSpeed() == 1.0f)
+		s_standard_volume = volume;
+	else
+		s_fast_forward_volume = volume;
+
+	if (s_output_stream)
+		s_output_stream->SetOutputVolume(volume);
 }
 
 float SPU2::GetNominalRate()
@@ -168,6 +232,8 @@ float SPU2::GetNominalRate()
 
 bool SPU2::SetOutputMuted(const bool muted)
 {
+	// See SetOutputVolume.
+	IOP_SIDE_ASSERT();
 	// User setting takes precedence. Unmute not guaranteed by design.
 	if (!s_output_stream || (!muted && EmuConfig.SPU2.OutputMuted))
 		return false;
@@ -208,6 +274,7 @@ void SPU2::SaveOutputVolume()
 
 void SPU2::SetOutputPaused(bool paused)
 {
+	IOP_SIDE_ASSERT();
 	s_output_stream->SetPaused(paused);
 }
 
@@ -248,15 +315,18 @@ void SPU2::InternalReset(bool psxmode)
 
 void SPU2::Reset(bool psxmode)
 {
+	SPU2Thread::Drain();
 	InternalReset(psxmode);
 	UpdateSampleRate();
 }
 
 void SPU2::OnTargetSpeedChanged()
 {
+	IOP_SIDE_ASSERT();
 	if (!s_output_stream)
 		return;
 
+	SPU2Thread::Drain(); // the worker writes the stream
 	if (s_output_stream->GetSynchronizationMode() == AudioSynchronizationMode::Disabled)
 	{
 		s_output_stream->EmptyBuffer();
@@ -300,6 +370,7 @@ bool SPU2::Open()
 	InternalReset(false);
 
 	CreateOutputStream();
+	SPU2Thread::Start();
 #ifdef PCSX2_DEVBUILD
 	WaveDump::Open();
 #endif
@@ -310,6 +381,7 @@ bool SPU2::Open()
 void SPU2::Close()
 {
 	FileLog("[%10d] SPU2 Close\n", Cycles);
+	SPU2Thread::Stop();
 
 	s_output_stream.reset();
 
@@ -329,8 +401,16 @@ bool SPU2::IsRunningPSXMode()
 
 void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 {
+	IOP_SIDE_ASSERT();
+	SPU2Thread::Drain();
 	const Pcsx2Config::SPU2Options& opts = EmuConfig.SPU2;
 	const Pcsx2Config::SPU2Options& old_opts = old_config.SPU2;
+
+	if (opts.ThreadedMixing != old_opts.ThreadedMixing)
+	{
+		SPU2Thread::Stop();
+		SPU2Thread::Start();
+	}
 
 	// No need to reinit for volume change.
 	if (opts.OutputMuted != old_opts.OutputMuted)
@@ -379,11 +459,23 @@ void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 
 void SPU2async()
 {
+	IOP_SIDE_ASSERT();
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::PushTarget(psxRegs.cycle, SPU2Thread::ForceSynchronous());
+		if (SPU2Thread::ForceSynchronous())
+			SPU2Thread::Drain();
+		else
+			SPU2Thread::ServiceMain();
+		return;
+	}
 	TimeUpdate(psxRegs.cycle);
 }
 
 u16 SPU2read(u32 rmem)
 {
+	IOP_SIDE_ASSERT();
+
 	u16 ret = 0xDEAD;
 	u32 core = 0;
 	const u32 mem = rmem & 0xFFFF;
@@ -397,6 +489,7 @@ u16 SPU2read(u32 rmem)
 
 	if (omem == 0x1f9001AC)
 	{
+		SPU2Thread::Drain();
 		Cores[core].ActiveTSA = Cores[core].TSA;
 		for (int i = 0; i < 2; i++)
 		{
@@ -409,7 +502,7 @@ u16 SPU2read(u32 rmem)
 	}
 	else
 	{
-		TimeUpdate(psxRegs.cycle);
+		SyncForRead();
 
 		if (rmem >> 16 == 0x1f80)
 		{
@@ -436,10 +529,17 @@ u16 SPU2read(u32 rmem)
 
 void SPU2write(u32 rmem, u16 value)
 {
+	IOP_SIDE_ASSERT();
+
 	// Note: Reverb/Effects are very sensitive to having precise update timings.
 	// If the SPU2 isn't in in sync with the IOP, samples can end up playing at rather
 	// incorrect pitches and loop lengths.
 
+	if (SPU2Thread::Enabled())
+	{
+		SPU2Thread::PushWrite(rmem, value, psxRegs.cycle);
+		return;
+	}
 	TimeUpdate(psxRegs.cycle);
 
 	if (rmem >> 16 == 0x1f80)
@@ -455,6 +555,7 @@ void SPU2write(u32 rmem, u16 value)
 
 s32 SPU2freeze(FreezeAction mode, freezeData* data)
 {
+	SPU2Thread::Drain();
 	pxAssume(data != nullptr);
 	if (!data)
 	{
@@ -516,6 +617,24 @@ static void DCFilter(float *input)
 
 __forceinline void spu2Output(StereoOut32 out)
 {
+	// Bench (PCSX2_AUDIO_HASH=1): running FNV-1a of the clamped output,
+	// printed every 10 s of audio, to compare mixing paths sample-exactly.
+	{
+		static const bool hash_on = std::getenv("PCSX2_AUDIO_HASH") != nullptr;
+		if (hash_on) [[unlikely]]
+		{
+			static u64 h = 14695981039346656037ull;
+			static u32 n = 0;
+			const u32 v = (static_cast<u16>(clamp_mix(out.Left)) << 16) | static_cast<u16>(clamp_mix(out.Right));
+			h = (h ^ v) * 1099511628211ull;
+			if (++n == 480000)
+			{
+				std::fprintf(stderr, "[pcsx2x6] audio hash %016llx\n", static_cast<unsigned long long>(h));
+				n = 0;
+			}
+		}
+	}
+
 	float conv[2];
 
 	conv[0] = static_cast<float>(clamp_mix(out.Left)) / INT16_MAX;

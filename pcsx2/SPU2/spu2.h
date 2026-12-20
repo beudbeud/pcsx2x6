@@ -11,6 +11,7 @@
 struct Pcsx2Config;
 
 class AudioStream;
+struct AudioStreamParameters;
 
 namespace SPU2
 {
@@ -63,6 +64,10 @@ u32 GetConsoleSampleRate();
 /// Tells SPU2 to forward audio packets to GSCapture.
 void SetAudioCaptureActive(bool active);
 bool IsAudioCaptureActive();
+
+/// Optional factory for a custom output stream (e.g. libretro frontend).
+/// When set, overrides the OutputModule setting. Set before Open().
+extern std::unique_ptr<AudioStream> (*CustomOutputStreamFactory)(u32 sample_rate, const AudioStreamParameters& parameters);
 } // namespace SPU2
 
 void SPU2write(u32 mem, u16 value);
@@ -70,6 +75,8 @@ u16 SPU2read(u32 mem);
 
 void SPU2async();
 s32 SPU2freeze(FreezeAction mode, freezeData* data);
+// The decoded ADPCM block each voice is partway through, which SPU2freeze leaves out. Load after SPU2freeze.
+s32 SPU2freezeVoiceBlocks(FreezeAction mode, freezeData* data);
 
 void SPU2readDMA4Mem(u16* pMem, u32 size);
 void SPU2writeDMA4Mem(u16* pMem, u32 size);
@@ -81,6 +88,6 @@ void SPU2writeDMA7Mem(u16* pMem, u32 size);
 extern u64 lClocks;
 
 extern void CounterUpdate(u32 DMAICounter);
-extern void TimeUpdate(u32 cClocks);
+extern void TimeUpdate(u64 cClocks);
 extern void SPU2_FastWrite(u32 rmem, u16 value);
 
