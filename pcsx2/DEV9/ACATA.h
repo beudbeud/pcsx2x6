@@ -92,11 +92,28 @@ namespace ACATA
         extern u32 nsector;
         extern s64 LBA;
 
-        void IO_Read(u32* addr, u32 val); //alternate version to vomit data straight away to a ptr
+        // Reads the sectors the last READ DMA asked for straight into addr, never more than size bytes,
+        // the DMA's own transfer. False when the image cannot supply them: the caller reports a drive
+        // error, and what was not read is zeroed.
+        bool IO_Read(u32* addr, u32 size);
         void IO_Write(u32* addr, u32 size);
         int IO_OpenImage();
         int IO_CloseImage();
     }
     void SetEnv(std::string ata_img_path, std::string ata_img_filename, std::string Media);
     void SetImgPath(const char* S);
+    // Decompress a CHD's next hunks on a second thread (ChdImage::SetReadahead). Taken when the image opens.
+    void SetChdReadahead(bool on);
+    // Where a CHD hard drive's writes are kept, beside the game's SRAM (ChdImage::OpenWrites).
+    extern std::string writespath;
+    void SetWritesFile(std::string path);
+    // The drive as a freshly started emulator has it: every register and transfer zero, at a game's
+    // start and at every reset of it.
+    void Reset();
+
+    // Synchronous 2048-byte ISO9660 sector read off the already-open arcade
+    // media image (CHD or flat file). Used by the ac0: ELF loader to read the
+    // filesystem directly through ACATA instead of re-mounting the image as a
+    // CDVD Iso source (which mis-detects the geometry). Returns false on error.
+    bool ReadIsoSector(u8* buf, u32 lsn);
 }

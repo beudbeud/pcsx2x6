@@ -13,6 +13,7 @@
 #include "ACJV.h"
 #include "ACRAM.h"
 #include "IopHw.h"
+#include "IopThread/OwnerAsserts.h"
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
@@ -31,6 +32,7 @@
 #include <stdarg.h>
 #include "DEV9.h"
 #include "ACDEV.h"
+#include "IopMem.h"
 #include "Config.h"
 #include "smap.h"
 
@@ -1080,17 +1082,18 @@ void DEV9readDMA8Mem(u32* pMem, int size)
 	// Instant ATAPI DMA: data was pre-read into a buffer during the ATAPI command.
 	if (ACATAPI::dma_read(pMem, size)) {
 		psxDMA8Interrupt();
-	} else if (ACCORE::DMA::PendTrasnfType == ACCORE::DMA::ATAPI) {
-		ACATA::TH::IO_Read(pMem, size);
+	} else if (ACCORE::DMA::PendTrasnfType == ACCORE::DMA::ATAPI || ACCORE::DMA::PendTrasnfType == ACCORE::DMA::ATA) {
+		// ARMSX2: never past the end of IOP memory, whatever the DMA was set up with. And a read the
+		// image cannot supply ends as the drive's uncorrectable-data error, which the game handles as a
+		// drive error, instead of stopping the emulator.
+		const std::ptrdiff_t offset = reinterpret_cast<u8*>(pMem) - iopMem->Main;
+		if (offset >= 0 && offset < static_cast<std::ptrdiff_t>(Ps2MemSize::ExposedIopRam))
+			size = std::min<int>(size, static_cast<int>(Ps2MemSize::ExposedIopRam - offset));
+		const bool ok = ACATA::TH::IO_Read(pMem, static_cast<u32>(std::max(size, 0)));
 		ACCORE::DMA::PendTrasnfType = ACCORE::DMA::NONE;
-		ACATA::R_STATUS = ATA_STAT_READY;
-		ACATA::R_NSECTOR = 0x03;
-		psxDMA8Interrupt();
-		ACCORE::intr(ACCORE::INTRN_ATA);
-	} else if (ACCORE::DMA::PendTrasnfType == ACCORE::DMA::ATA) {
-		ACATA::TH::IO_Read(pMem, size);
-		ACCORE::DMA::PendTrasnfType = ACCORE::DMA::NONE;
-		ACATA::R_STATUS = ATA_STAT_READY;
+		ACATA::R_STATUS = ok ? ATA_STAT_READY : (ATA_STAT_READY | ATA_STAT_ERR);
+		if (!ok)
+			ACATA::R_ERROR = ATA_ERR_ECC;
 		ACATA::R_NSECTOR = 0x03;
 		psxDMA8Interrupt();
 		ACCORE::intr(ACCORE::INTRN_ATA);
@@ -1190,6 +1193,9 @@ void DEV9async(u32 cycles)
 
 void DEV9CheckChanges(const Pcsx2Config& old_config)
 {
+	// Reopens the network adapter and the disk the IOP's DEV9 code is using: the CPU thread holds the IOP
+	// (IOP thread design 8.5).
+	IOP_SIDE_ASSERT();
 	if (!isRunning)
 		return;
 
