@@ -276,6 +276,7 @@ void InterpVU1::Execute(u32 cycles)
 		}
 		Step();
 	}
-	VU1.VI[REG_TPC].UL >>= 3;
+	// TPC wraps: a stop after the last pair leaves pair 0, not 0x800.
+	VU1.VI[REG_TPC].UL = (VU1.VI[REG_TPC].UL & VU1_PROGMASK) >> 3;
 	VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
 }
