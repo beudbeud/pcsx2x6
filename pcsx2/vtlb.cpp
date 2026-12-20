@@ -31,9 +31,9 @@
 
 #include "GS/GSVector.h"
 
+#include <algorithm>
 #include <bit>
 #include <map>
-#include <unordered_set>
 #include <unordered_map>
 
 #define FASTMEM_LOG(...)
@@ -83,7 +83,7 @@ static std::unique_ptr<SharedMemoryMappingArea> s_fastmem_area;
 static std::vector<u32> s_fastmem_virtual_mapping; // maps vaddr -> mainmem offset
 static std::unordered_multimap<u32, u32> s_fastmem_physical_mapping; // maps mainmem offset -> vaddr
 static std::unordered_map<uptr, LoadstoreBackpatchInfo> s_fastmem_backpatch_info;
-static std::unordered_set<u32> s_fastmem_faulting_pcs;
+static std::vector<u32> s_fastmem_faulting_pcs; // sorted; lookups via binary search
 
 vtlb_private::VTLBPhysical vtlb_private::VTLBPhysical::fromPointer(sptr ptr)
 {
@@ -539,9 +539,33 @@ static __ri void vtlb_Miss(u32 addr, u32 mode)
 		return;
 	}
 
+#ifdef __aarch64__
+	// arm64 recompiler: raise the TLB-miss exception here. cpuTlbMissR/W sets
+	// cpuRegs.pc to the exception vector, which the rec picks up at the next
+	// dispatch — no CancelInstruction longjmp (which is interpreter-only; the
+	// arm64 rec returns and lets the exception state take effect at block end).
+	//
+	// Log first, and on the same terms as the x86 path below: this diverges from
+	// upstream x86 behaviour (which ignores the miss), so a game that silently
+	// tolerated misses before will now be redirected into its exception handler.
+	// Without the log that difference is invisible from a boot trace.
+	{
+		static int spamStop = 0;
+		if (spamStop++ < 50 || IsDevBuild)
+			Console.Error("%s (raising exception)", message.c_str());
+	}
+	if (mode)
+		cpuTlbMissW(addr, cpuRegs.branch);
+	else
+		cpuTlbMissR(addr, cpuRegs.branch);
+#else
+	// x86 recompiler: upstream behavior — log and continue without raising
+	// (x86 recCancelInstruction is a stub, so the arm64 exception path above
+	// must not run here).
 	static int spamStop = 0;
 	if (spamStop++ < 50 || IsDevBuild)
 		Console.Error(message);
+#endif
 }
 
 // BusError exception: more serious than a TLB miss.  If properly emulated the PS2 kernel
@@ -717,6 +741,11 @@ __ri vtlbHandler vtlb_RegisterHandler(vtlbMemR8FP* r8, vtlbMemR16FP* r16, vtlbMe
 	vtlbHandler rv = vtlb_NewHandler();
 	vtlb_ReassignHandler(rv, r8, r16, r32, r64, r128, w8, w16, w32, w64, w128);
 	return rv;
+}
+
+bool vtlb_IsUnmappedHandlerID(vtlbHandler id)
+{
+	return id == UnmappedVirtHandler || id == UnmappedPhyHandler;
 }
 
 
@@ -917,6 +946,11 @@ static bool vtlb_GetMainMemoryOffset(u32 paddr, u32* mainmem_offset, u32* mainme
 
 static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageProtectionMode& mode)
 {
+	// Bail if the fastmem area was never allocated (the 4 GB reservation can
+	// fail on low-VA hosts). Mirrors vtlb_RemoveFastmemMappings.
+	if (s_fastmem_virtual_mapping.empty())
+		return;
+
 	FASTMEM_LOG("Create fastmem mapping @ vaddr %08X mainmem %08X", vaddr, mainmem_offset);
 
 	const u32 page = vaddr / VTLB_PAGE_SIZE;
@@ -990,6 +1024,12 @@ static void vtlb_RemoveFastmemMapping(u32 vaddr)
 
 static void vtlb_RemoveFastmemMappings(u32 vaddr, u32 size)
 {
+	// If the 4 GB fastmem area reservation failed, s_fastmem_virtual_mapping is
+	// never resized and stays empty. Indexing it would deref NULL; there is
+	// nothing to remove anyway.
+	if (s_fastmem_virtual_mapping.empty())
+		return;
+
 	pxAssert((vaddr & VTLB_PAGE_MASK) == 0);
 	pxAssert(size > 0 && (size & VTLB_PAGE_MASK) == 0);
 
@@ -1049,12 +1089,18 @@ bool vtlb_ResolveFastmemMapping(uptr* addr)
 
 bool vtlb_GetGuestAddress(uptr host_addr, u32* guest_addr)
 {
-	uptr fastmem_start = (uptr)vtlbdata.fastmem_base;
-	uptr fastmem_end = fastmem_start + 0xFFFFFFFFu;
-	if (host_addr < fastmem_start || host_addr > fastmem_end)
+	// Explicit unsigned bound rather than `fastmem_start + 0xFFFFFFFF` + a
+	// two-sided compare: that addition overflows a 64-bit uptr when the fastmem
+	// mapping lands within 4 GB of the top of the address space, wrapping
+	// fastmem_end below fastmem_start and silently rejecting every valid
+	// in-range address. Subtraction-first wraps a below-base host to a huge
+	// offset, so a single `offset >= FASTMEM_AREA_SIZE` check is overflow-proof.
+	const uptr fastmem_start = (uptr)vtlbdata.fastmem_base;
+	const uptr offset = host_addr - fastmem_start;
+	if (offset >= FASTMEM_AREA_SIZE)
 		return false;
 
-	*guest_addr = static_cast<u32>(host_addr - fastmem_start);
+	*guest_addr = static_cast<u32>(offset);
 	return true;
 }
 
@@ -1128,14 +1174,16 @@ bool vtlb_BackpatchLoadStore(uptr code_address, uptr fault_address)
 	Cpu->Clear(info.guest_pc, 1);
 
 	// and store the pc in the faulting list, so that we don't emit another fastmem loadstore
-	s_fastmem_faulting_pcs.insert(info.guest_pc);
+	auto it = std::lower_bound(s_fastmem_faulting_pcs.begin(), s_fastmem_faulting_pcs.end(), info.guest_pc);
+	if (it == s_fastmem_faulting_pcs.end() || *it != info.guest_pc)
+		s_fastmem_faulting_pcs.insert(it, info.guest_pc);
 	s_fastmem_backpatch_info.erase(iter);
 	return true;
 }
 
 bool vtlb_IsFaultingPC(u32 guest_pc)
 {
-	return (s_fastmem_faulting_pcs.find(guest_pc) != s_fastmem_faulting_pcs.end());
+	return std::binary_search(s_fastmem_faulting_pcs.begin(), s_fastmem_faulting_pcs.end(), guest_pc);
 }
 
 //virtual mappings
@@ -1449,8 +1497,19 @@ void mmap_MarkCountedRamPage(u32 paddr)
 
 	paddr &= ~__pagemask;
 
+	// Same story as the fault handler: anything PSM resolves outside main RAM is
+	// ROM or VU memory, which is never under EE write protection, so there is
+	// nothing here to mark. Bounded the way mmap_GetRamPageInfo already does it.
+	// The old int also went negative for a pointer below Main and indexed
+	// backwards out of the array. No caller reaches either case today, they all
+	// come through mmap_GetRamPageInfo first, but it is a nasty thing to leave
+	// lying around for the next one.
 	uptr ptr = (uptr)PSM(paddr);
-	int rampage = (ptr - (uptr)eeMem->Main) >> __pageshift;
+	uptr rampage = ptr - (uptr)eeMem->Main;
+	if (!ptr || rampage >= Ps2MemSize::ExposedRam)
+		return;
+
+	rampage >>= __pageshift;
 
 	// Important: Update the ReverseRamMap here because TLB changes could alter the paddr
 	// mapping into eeMem->Main.
@@ -1467,7 +1526,8 @@ void mmap_MarkCountedRamPage(u32 paddr)
 
 	m_PageProtectInfo[rampage].Mode = ProtMode_Write;
 	HostSys::MemProtect(&eeMem->Main[rampage << __pageshift], __pagesize, PageAccess_ReadOnly());
-	vtlb_UpdateFastmemProtection(rampage << __pageshift, __pagesize, PageAccess_ReadOnly());
+	// Narrowing is safe, the bound above keeps this under ExposedRam.
+	vtlb_UpdateFastmemProtection(static_cast<u32>(rampage << __pageshift), __pagesize, PageAccess_ReadOnly());
 }
 
 // offset - offset of address relative to psM.
@@ -1500,9 +1560,16 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		// this was inside the fastmem area. check if it's a code page
 		// fprintf(stderr, "Fault on fastmem %p vaddr %08X\n", info.addr, vaddr);
 
+		// PSM resolves the whole physical map, not just main RAM, so a fault on
+		// VU memory or ROM arrives here with an offset way past the end of the
+		// table. Reading it is out of bounds, and if the aliased value happens to
+		// match ProtMode_Write we walk into mmap_ClearCpuBlock and write a
+		// ProtMode over whatever follows the array. The branch below has always
+		// had this check; this one never did.
 		uptr ptr = (uptr)PSM(vaddr);
 		uptr offset = (ptr - (uptr)eeMem->Main);
-		if (ptr && m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
+		if (ptr && offset < Ps2MemSize::ExposedRam &&
+			m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
 		{
 			// fprintf(stderr, "Not backpatching code write at %08X\n", vaddr);
 			mmap_ClearCpuBlock(offset);

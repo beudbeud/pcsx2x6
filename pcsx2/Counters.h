@@ -4,6 +4,7 @@
 #pragma once
 
 #include "MemoryTypes.h"
+#include "IopThread/IopThreadMode.h"
 
 struct EECNT_MODE
 {
@@ -114,6 +115,19 @@ struct SyncCounter
 extern const char* ReportVideoMode();
 extern const char* ReportInterlaceMode();
 extern Counter counters[4];
+
+// Precomputed fast-read state for the EE JIT's inline RCNTn_COUNT loads.
+// guard == 0 forces the C++ handler (hblank clock, gates, stopped counter,
+// pending target/overflow clamps). Otherwise the JIT computes
+//   (u16)(count + ((cpuRegs.cycle - (u32)startCycle) >> shift))
+// which is value-exact below `guard` (no clamp can engage there).
+struct RcntJitReadState
+{
+	u32 guard;
+	u32 shift;
+};
+extern RcntJitReadState g_rcntJitRead[4];
+extern void rcntUpdateJitReadState(int index);
 extern SyncCounter hsyncCounter;
 extern SyncCounter vsyncCounter;
 
@@ -122,10 +136,16 @@ extern u64 nextStartCounter;
 extern uint g_FrameCount;
 extern bool s_sys256_mode;
 
+// The counters' per-event-test update. Instances for Off and Lockstep, called by the instance of the
+// event test for the same mode (_cpuEventTest_Shared<M>), so the calls they make to the IOP's counters
+// (IopBridge::HBlankStart<M> and the rest) are chosen at compile time.
+template <IopThreadMode M>
 extern void rcntUpdate_hScanline();
+template <IopThreadMode M>
 extern void rcntUpdate_vSync();
 extern bool rcntCanCount(int i);
 extern void rcntSyncCounter(int i);
+template <IopThreadMode M>
 extern void rcntUpdate();
 
 extern void rcntInit();
@@ -134,4 +154,8 @@ template< uint page > extern bool rcntWrite32( u32 mem, mem32_t& value );
 template< uint page > extern u16 rcntRead32( u32 mem );		// returns u16 by design! (see implementation for details)
 
 extern void UpdateVSyncRate(bool force);
+#ifdef PCSX2_RECOMPILER_TESTS
+// UpdateVSyncRate(true) without the frame-rate change it reports, which needs a running GS.
+void RetimeVSyncForTest();
+#endif
 

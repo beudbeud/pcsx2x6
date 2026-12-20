@@ -9,6 +9,8 @@
 #include "Counters.h"
 #include "IopCounters.h"
 #include "IopMem.h"
+#include "IopThread/IopBridge.h"
+#include "IopThread/SharedWord.h"
 
 #include "GS.h"
 #include "GS/GS.h"
@@ -29,6 +31,33 @@ uint g_FrameCount = 0;
 // Counter 4 takes care of scanlines - hSync/hBlanks
 // Counter 5 takes care of vSync/vBlanks
 Counter counters[4];
+
+// Fast-read state for the EE JIT's inline RCNTn_COUNT loads. guard==0 routes
+// the read to the C++ handler; below the guard the inline arithmetic is
+// value-exact (no clamp, no gate, no hblank clock, no pending-flag hold).
+RcntJitReadState g_rcntJitRead[4];
+
+void rcntUpdateJitReadState(int index)
+{
+	const Counter& c = counters[index];
+	u32 guard = 0;
+	u32 shift = 1;
+	switch (c.rate)
+	{
+		case 2:   shift = 1; break;
+		case 32:  shift = 5; break;
+		case 512: shift = 9; break;
+		default:  shift = 0; break; // hblank rate; ClockSource==3 keeps guard at 0
+	}
+	if (c.mode.ClockSource != 0x3 && c.mode.IsCounting && !c.mode.EnableGate &&
+		!c.mode.TargetReached && !c.mode.OverflowReached)
+	{
+		const u32 target = c.target & 0xffff;
+		guard = (c.mode.ZeroReturn && target != 0) ? target : 0x10000;
+	}
+	g_rcntJitRead[index].guard = guard;
+	g_rcntJitRead[index].shift = shift;
+}
 SyncCounter hsyncCounter;
 SyncCounter vsyncCounter;
 bool s_sys256_mode = false;
@@ -71,6 +100,11 @@ static __fi void _rcntSet(int cntidx)
 {
 	s32 c;
 	pxAssume(cntidx <= 4); // rcntSet isn't valid for h/vsync counters.
+
+	// Every mutation of counter state (mode/count/target writes, rcntUpdate's
+	// flag processing, savestate load) funnels through here — keep the JIT's
+	// inline-read guard in sync at the same choke point.
+	rcntUpdateJitReadState(cntidx);
 
 	const Counter& counter = counters[cntidx];
 
@@ -179,6 +213,7 @@ void rcntInit()
 	{
 		counters[i].rate = 2;
 		counters[i].target = 0xffff;
+		rcntUpdateJitReadState(i);
 	}
 	counters[0].interrupt = 9;
 	counters[1].interrupt = 10;
@@ -217,7 +252,7 @@ static void vSyncInfoCalc(vSyncTimingInfo* info, double framesPerSecond, u32 sca
 	// Dynasty Warriors 3 Xtreme Legends - fake save corruption when loading save
 	// Jak II - random speedups
 	// Shadow of Rome - FMV audio issues
-	const bool ntsc_hblank = gsVideoMode != GS_VideoMode::PAL && gsVideoMode != GS_VideoMode::DVD_PAL;
+	const bool ntsc_hblank = gsVideoMode != GS_VideoMode::PAL && gsVideoMode != GS_VideoMode::DVD_PAL && (gsVideoMode != GS_VideoMode::Uninitialized || framesPerSecond != 25.00);
 	const u64 HalfFrame = Frame / 2;
 	const float extra_scanlines = static_cast<float>(IsProgressiveVideoMode()) * (ntsc_hblank ? 0.5f : 1.5f);
 	const u64 Blank = Scanline * ((ntsc_hblank ? 22.5f : 24.5f) + extra_scanlines);
@@ -309,7 +344,9 @@ double GetVerticalFrequency()
 	// https://web.archive.org/web/20120629231826fw_/http://ntsc-tv.com/index.html
 	// https://web.archive.org/web/20200831051302/https://www.hdretrovision.com/240p/
 
-	switch (gsVideoMode)
+
+	// Called from threads other than the one that sets the video mode (see gsSetVideoMode).
+	switch (SharedWord::LoadRelaxed(gsVideoMode))
 	{
 		case GS_VideoMode::Uninitialized: // SetGsCrt hasn't executed yet, give some temporary values.
 			return 60.00;
@@ -333,7 +370,8 @@ double GetVerticalFrequency()
 	}
 }
 
-void UpdateVSyncRate(bool force)
+// Rebuilds the vsync timings and moves the counters onto them. Returns whether it did.
+static bool RetimeVSync(bool force)
 {
 	// Notice:  (and I probably repeat this elsewhere, but it's worth repeating)
 	//  The PS2's vsync timer is an *independent* crystal that is fixed to either 59.94 (NTSC)
@@ -347,6 +385,7 @@ void UpdateVSyncRate(bool force)
 
 	if (vSyncInfo.Framerate != frames_per_second || vSyncInfo.VideoMode != gsVideoMode || force)
 	{
+		const vSyncTimingInfo old = vSyncInfo;
 		u32 total_scanlines = 0;
 		bool custom = false;
 
@@ -410,21 +449,40 @@ void UpdateVSyncRate(bool force)
 		if (custom && video_mode_initialized)
 			Console.WriteLn(Color_StrongGreen, "  ... with user configured refresh rate: %.02f Hz", vertical_frequency);
 
-		s32 hdiff = hsyncCounter.deltaCycles;
-		s32 vdiff = vsyncCounter.deltaCycles;
-		hsyncCounter.deltaCycles = (hsyncCounter.Mode == MODE_HBLANK) ? vSyncInfo.hBlank : vSyncInfo.hRender;
-		vsyncCounter.deltaCycles = (vsyncCounter.Mode == MODE_GSBLANK) ?
-		                               vSyncInfo.GSBlank :
-		                               ((vsyncCounter.Mode == MODE_VBLANK) ? vSyncInfo.Blank : vSyncInfo.Render);
+		// The same timings again (a state load rebuilds the ones it saved) leave the counters as they are: the scanline
+		// in progress can carry the hSyncError a vsync start added, and re-basing it would push every later one back.
+		if (old.hRender != vSyncInfo.hRender || old.hBlank != vSyncInfo.hBlank || old.Render != vSyncInfo.Render ||
+			old.Blank != vSyncInfo.Blank || old.GSBlank != vSyncInfo.GSBlank)
+		{
+			s32 hdiff = hsyncCounter.deltaCycles;
+			s32 vdiff = vsyncCounter.deltaCycles;
+			hsyncCounter.deltaCycles = (hsyncCounter.Mode == MODE_HBLANK) ? vSyncInfo.hBlank : vSyncInfo.hRender;
+			vsyncCounter.deltaCycles = (vsyncCounter.Mode == MODE_GSBLANK) ?
+			                               vSyncInfo.GSBlank :
+			                               ((vsyncCounter.Mode == MODE_VBLANK) ? vSyncInfo.Blank : vSyncInfo.Render);
 
-		hsyncCounter.startCycle += hdiff - hsyncCounter.deltaCycles;
-		vsyncCounter.startCycle += vdiff - vsyncCounter.deltaCycles;
+			hsyncCounter.startCycle += hdiff - hsyncCounter.deltaCycles;
+			vsyncCounter.startCycle += vdiff - vsyncCounter.deltaCycles;
+		}
 
 		cpuRcntSet();
-
-		VMManager::Internal::FrameRateChanged();
+		return true;
 	}
+	return false;
 }
+
+void UpdateVSyncRate(bool force)
+{
+	if (RetimeVSync(force))
+		VMManager::Internal::FrameRateChanged();
+}
+
+#ifdef PCSX2_RECOMPILER_TESTS
+void RetimeVSyncForTest()
+{
+	RetimeVSync(true);
+}
+#endif
 
 // FMV switch stuff
 extern u64 eecount_on_last_vdec;
@@ -486,6 +544,7 @@ static __fi void DoFMVSwitch()
 	}
 }
 
+template <IopThreadMode M>
 static __fi void VSyncStart(u64 sCycle)
 {
 	// End-of-frame tasks.
@@ -504,15 +563,15 @@ static __fi void VSyncStart(u64 sCycle)
 	EECNT_LOG("    ================  EE COUNTER VSYNC START (frame: %d)  ================", g_FrameCount);
 
 	// Memcard auto ejection - Uses a tick system timed off of real time, decrementing one tick per frame.
-	AutoEject::CountDownTicks();
+	IopBridge::AutoEjectTick<M>();
 	// Memcard IO detection - Uses a tick system to determine when memcards are no longer being written.
-	MemcardBusy::Decrement();
+	IopBridge::MemcardBusyTick<M>();
 
 	if (!GSSMODE1reg.SINT)
 	{
 		hwIntcIrq(INTC_VBLANK_S);
 		rcntStartGate(true, sCycle); // Counters Start Gate code
-		psxVBlankStart();
+		IopBridge::VBlankStart<M>();
 	}
 
 	// INTC - VB Blank Start Hack --
@@ -563,6 +622,7 @@ static __fi void GSVSync()
 	}
 }
 
+template <IopThreadMode M>
 static __fi void VSyncEnd(u64 sCycle)
 {
 	EECNT_LOG("    ================  EE COUNTER VSYNC END (frame: %d)  ================", g_FrameCount);
@@ -571,7 +631,7 @@ static __fi void VSyncEnd(u64 sCycle)
 	if (!GSSMODE1reg.SINT)
 	{
 		hwIntcIrq(INTC_VBLANK_E); // HW Irq
-		psxVBlankEnd(); // psxCounters vBlank End
+		IopBridge::VBlankEnd<M>(); // psxCounters vBlank End
 		rcntEndGate(true, sCycle); // Counters End Gate Code
 	}
 
@@ -586,6 +646,7 @@ static u32 hsc = 0;
 static int vblankinc = 0;
 #endif
 
+template <IopThreadMode M>
 __fi void rcntUpdate_vSync()
 {
 	if (!cpuTestCycle(vsyncCounter.startCycle, vsyncCounter.deltaCycles))
@@ -596,7 +657,7 @@ __fi void rcntUpdate_vSync()
 		vsyncCounter.startCycle += vSyncInfo.Blank;
 		vsyncCounter.deltaCycles = vSyncInfo.Render;
 
-		VSyncEnd(vsyncCounter.startCycle);
+		VSyncEnd<M>(vsyncCounter.startCycle);
 
 		vsyncCounter.Mode = MODE_VRENDER; // VSYNC END - Render begin
 	}
@@ -613,7 +674,7 @@ __fi void rcntUpdate_vSync()
 		vsyncCounter.startCycle += vSyncInfo.Render;
 		vsyncCounter.deltaCycles = vSyncInfo.GSBlank;
 
-		VSyncStart(vsyncCounter.startCycle);
+		VSyncStart<M>(vsyncCounter.startCycle);
 
 		vsyncCounter.Mode = MODE_GSBLANK;
 
@@ -633,6 +694,7 @@ __fi void rcntUpdate_vSync()
 	}
 }
 
+template <IopThreadMode M>
 __fi void rcntUpdate_hScanline()
 {
 	if (!cpuTestCycle(hsyncCounter.startCycle, hsyncCounter.deltaCycles))
@@ -648,7 +710,7 @@ __fi void rcntUpdate_hScanline()
 		if (!GSSMODE1reg.SINT)
 		{
 			rcntEndGate(false, hsyncCounter.startCycle);
-			psxHBlankEnd();
+			IopBridge::HBlankEnd<M>();
 		}
 
 		hsyncCounter.Mode = MODE_HRENDER;
@@ -669,7 +731,7 @@ __fi void rcntUpdate_hScanline()
 			}
 
 			rcntStartGate(false, hsyncCounter.startCycle);
-			psxHBlankStart();
+			IopBridge::HBlankStart<M>();
 		}
 
 		hsyncCounter.Mode = MODE_HBLANK;
@@ -754,11 +816,12 @@ __fi void rcntSyncCounter(int i)
 // forceinline note: this method is called from two locations, but one
 // of them is the interpreter, which doesn't count. ;)  So might as
 // well forceinline it!
+template <IopThreadMode M>
 __fi void rcntUpdate()
 {
-	rcntUpdate_vSync();
+	rcntUpdate_vSync<M>();
 	// HBlank after as VSync can do error compensation
-	rcntUpdate_hScanline();
+	rcntUpdate_hScanline<M>();
 
 	// Update counters so that we can perform overflow and target tests.
 
@@ -775,6 +838,17 @@ __fi void rcntUpdate()
 
 	cpuRcntSet();
 }
+
+// One instance per IOP thread mode, called by the event test instance for the same mode.
+template void rcntUpdate_hScanline<IopThreadMode::Off>();
+template void rcntUpdate_hScanline<IopThreadMode::Lockstep>();
+template void rcntUpdate_hScanline<IopThreadMode::Threaded>();
+template void rcntUpdate_vSync<IopThreadMode::Off>();
+template void rcntUpdate_vSync<IopThreadMode::Lockstep>();
+template void rcntUpdate_vSync<IopThreadMode::Threaded>();
+template void rcntUpdate<IopThreadMode::Off>();
+template void rcntUpdate<IopThreadMode::Lockstep>();
+template void rcntUpdate<IopThreadMode::Threaded>();
 
 static __fi void _rcntSetGate(int index)
 {
@@ -959,6 +1033,43 @@ __fi u32 rcntRcount(int index)
 	rcntSyncCounter(index);
 
 	ret = counters[index].count;
+
+	// Never expose a boundary crossing (wrap or target-reset) to the guest
+	// before the corresponding interrupt has actually been DELIVERED. On
+	// hardware the boundary and the interrupt are the same edge, and with
+	// interrupts enabled the handler preempts before any later read can
+	// execute — a wrapped count paired with the pre-overflow ISR state is an
+	// impossible observation. Under the JITs that window is real and spans
+	// two phases:
+	//   1. The count (derived from the live cpuRegs.cycle) has crossed the
+	//      boundary but the scheduled rcntUpdate event hasn't run yet.
+	//   2. rcntUpdate has processed the crossing (count wrapped, OVFF/EQUF
+	//      set, INTC raised) but the exception is still waiting for the next
+	//      event test to be dispatched, so the guest's ISR hasn't run.
+	// The arm64 rec's linked blocks defer event tests further than LUT
+	// dispatch did, widening the window: a guest lock-free clock (overflow-
+	// ISR wrap accumulator + live T_COUNT read) sees time go backwards and
+	// can spin forever (NFL 2K5 upstream; same class of loop exists in other
+	// titles). Clamp the read to just-before-the-boundary until delivery.
+	// The deliverability guard makes this exact: with interrupts blocked
+	// (DI/EXL — including inside the handler itself) or the INTC source
+	// masked, the guest legitimately observes the wrapped count, as on
+	// hardware.
+	const u32 target = counters[index].target & 0xffff;
+	const bool intc_pending_delivery =
+		(psHu32(INTC_STAT) & psHu32(INTC_MASK) & (1u << counters[index].interrupt)) &&
+		(cpuRegs.CP0.n.Status.val & 0x400) &&
+		cpuRegs.CP0.n.Status.b.EIE && cpuRegs.CP0.n.Status.b.IE &&
+		!cpuRegs.CP0.n.Status.b.EXL && !cpuRegs.CP0.n.Status.b.ERL;
+	if (counters[index].mode.ZeroReturn)
+	{
+		if (target != 0 && (ret >= target || (counters[index].mode.TargetReached && intc_pending_delivery)))
+			ret = target - 1;
+	}
+	else if (ret > 0xffff || (counters[index].mode.OverflowReached && intc_pending_delivery))
+	{
+		ret = 0xffff;
+	}
 
 	// Spams the Console.
 	EECNT_LOG("EE Counter[%d] readCount32 = %x", index, ret);

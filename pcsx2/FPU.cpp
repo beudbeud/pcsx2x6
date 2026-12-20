@@ -342,7 +342,15 @@ void RSQRT_S() {
 
 	if ( ( _FtValUl_ & 0x7F800000 ) == 0 ) { // Ft is zero (Denormals are Zero)
 		_ContVal_ |= FPUflagD | FPUflagSD;
-		_FdValUl_ = ( _FtValUl_ & 0x80000000 ) | posFmax;
+		// The sign of FS ALONE. Unlike DIV.S there is no xor here: rsqrt
+		// divides by sqrt(|Ft|), so the divisor has no sign left to contribute
+		// by the time the division happens. Console rows witness it --
+		// rsqrt(+0, -0) is positive and rsqrt(-0, -0) is negative, and an xor
+		// rule (or Ft's sign, which this used) flips both. x86 recRSQRThelper1
+		// has always taken Fs's sign. The magnitude stays at posFmax, the
+		// shared saturation compromise -- silicon says 0x7FFFFFFF there, which
+		// is the top-binade question, not the sign question.
+		_FdValUl_ = ( _FsValUl_ & 0x80000000 ) | posFmax;
 		return;
 	}
 	else if ( _FtValUl_ & 0x80000000 ) { // Ft is negative
@@ -359,13 +367,46 @@ void RSQRT_S() {
 void SQRT_S() {
 	clearFPUFlags(FPUflagI | FPUflagD);
 
-	if ( ( _FtValUl_ & 0x7F800000 ) == 0 ) // If Ft = +/-0
-		_FdValUl_ = _FtValUl_ & 0x80000000;// result is 0
-	else if ( _FtValUl_ & 0x80000000 ) { // If Ft is Negative
+	// Invalid-operation keys off the SIGN BIT ALONE. -0 and the negative
+	// denormals raise it too, even though they are flushed to -0 and produce a
+	// perfectly ordinary +0: the exponent field plays no part. It used to sit
+	// inside a negative-normal arm, so those two operand classes came back with
+	// FCR31 untouched. x86's recSQRT_S_xmm has always tested the sign
+	// bit alone (iFPU.cpp, MOVMSKPS & 1), as has the FULL-mode DOUBLE path in
+	// iFPUd-arm64.cpp. Scored against a first-party capture over the sign x
+	// exponent matrix -- see EeRecFpu.SqrtSInvalidFlagFollowsTheSignBitAlone.
+	if ( _FtValUl_ & 0x80000000 )
 		_ContVal_ |= FPUflagI | FPUflagSI;
-		_FdValf_ = sqrt( fabs( fpuDouble( _FtValUl_ ) ) );
-	} else
-		_FdValf_ = sqrt( fpuDouble( _FtValUl_ ) ); // If Ft is Positive
+
+	if ( ( _FtValUl_ & 0x7F800000 ) == 0 ) // If Ft = +/-0 (denormals included)
+	{
+		_FdValUl_ = 0;                     // +0: the EE drops the sign here, and
+		                                   // both recompilers already do (they
+		                                   // take |Ft| before the sqrt). See
+		                                   // EeRecFpu.SqrtSOfNegativeZeroIsPositiveZero.
+	}
+	else if ( ( _FtValUl_ & 0x7F800000 ) == 0x7F800000 )
+	{
+		// Exponent 255 is an ordinary binade on the EE -- the representable max
+		// is 0x7FFFFFFF, not FLT_MAX -- so fpuDouble()'s clamp hands sqrt a
+		// different operand rather than a rounded one: sqrt(0x7FFFFFFF) came
+		// back 0x5F7FFFFF where the console gives 0x5FB504F3. Square-root
+		// |Ft|/4 and double it instead. 4 is an even power of two, so its own
+		// square root is exact and the sqrt below stays the only rounding step.
+		// recSQRT_S_xmm (iFPU-arm64.cpp) emits the same two steps and carries
+		// the rest of the argument.
+		//
+		// RSQRT_S does not get this: its two clamped operands cancel on
+		// rsqrt(2^128, 2^128), so unclamping only the sqrt breaks that row.
+		// It is all-or-nothing and is a separate change.
+		FPRreg quarter;
+		quarter.UL = ( _FtValUl_ & 0x7FFFFFFF ) - 0x01000000; // |Ft| / 4
+		_FdValf_ = 2.0 * sqrt( (double)quarter.f );
+	}
+	else
+	{
+		_FdValf_ = sqrt( fabs( fpuDouble( _FtValUl_ ) ) ); // sqrt of |Ft|
+	}
 }
 
 void SUB_S() {

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "IopThread/IopThreadMode.h"
+
 #include "common/Pcsx2Defs.h"
 
 #include <array>
@@ -255,10 +257,49 @@ struct tlbs
 
 #endif
 
+// COP2 macro-mode rec constants + scratch (arm64 EE recompiler; emitters in
+// iCOP2-arm64.cpp). Rec-private, NOT savestate-serialized; the constant
+// entries are (re)written by cop2RecWritePackConstants() at every
+// recResetRaw. denormStatusFlag is the divide-unit ops' per-op scratch:
+// re-seeded from VU0.VI[REG_STATUS_FLAG] by each of them before it is read.
+struct EeCop2RecState
+{
+	alignas(16) u32 maxFloat[4];      // +FLT_MAX per lane (clamp upper bound)
+	alignas(16) u32 minFloat[4];      // -FLT_MAX per lane (pre-negated lower bound)
+	alignas(16) u32 destMasks[16][4]; // per-XYZW lane-select masks (lane = ~0 if written)
+	alignas(16) u16 clipWeights[8];   // VCLIP per-comparison clip-bit weights
+	alignas(16) u16 flagNibbleMask[8];    // MAC nibbles, twice (COP2 flag run close)
+	alignas(16) u16 flagNibbleWeights[8]; // their STATUS bits: current, then sticky
+	u32 denormStatusFlag;             // denormalized status-flag scratch
+};
+
 struct cpuRegistersPack
 {
 	alignas(16) cpuRegisters cpuRegs;
 	alignas(16) fpuRegisters fpuRegs;
+
+	// EE call-ret shadow-stack ring (arm64 EE recompiler, EE_CALLRET_STACK;
+	// see iR5900-arm64.cpp). Lives in the pack so JIT block tails reach it
+	// with a single [RSTATE, #imm] access. Prediction-only state: NOT
+	// savestate-serialized (Freeze(cpuRegs) covers cpuRegisters alone) and
+	// reset by recResetRaw. GE-16: one live frame pointer (base | offset —
+	// the ring is 64KB-aligned and 64KB-sized, so the emitted Bfxil wraps
+	// the low 16 bits in place, keeping base+off recombination and the
+	// separate offset load off the push/pop paths). Always 16-aligned.
+	// x86 builds carry the 8 bytes and never touch them.
+	alignas(16) u64 eeCallRetPtr;
+
+	// COP2 macro-mode constants/scratch — in the pack for the same reason as
+	// the call-ret fields: one [RSTATE, #imm] instruction per access from
+	// emitted code, instead of a 3-insn absolute-address materialization per
+	// use (the JIT cache is too far from the data segment for adrp to reach).
+	// x86 builds carry the bytes and never touch them.
+	alignas(16) EeCop2RecState cop2Rec;
+
+	// {0,1,...,15}. QFSRV's TBL index is this ramp plus a broadcast sa, and
+	// it is here rather than in a literal for the same reason as the block
+	// above: one load against RSTATE instead of a per-site literal.
+	alignas(16) u8 byteRamp[16];
 };
 
 alignas(16) extern cpuRegistersPack _cpuRegistersPack;
@@ -281,6 +322,7 @@ static cpuRegisters& cpuRegs = _cpuRegistersPack.cpuRegs;
 static fpuRegisters& fpuRegs = _cpuRegistersPack.fpuRegs;
 
 extern bool eeEventTestIsActive;
+
 
 void intUpdateCPUCycles();
 void intEventTest();
@@ -411,11 +453,38 @@ extern int  cpuTestCycle( u64 startCycle, s32 delta );
 extern void cpuSetEvent();
 extern int cpuGetCycles(int interrupt);
 
-extern void _cpuEventTest_Shared();		// for internal use by the Dynarecs and Ints inside R5900:
+// The shared event test, compiled once per IOP thread mode. The mode only changes how the IOP's slice
+// is run, and which instance is called is chosen where the CPU provider is reset (the JIT's dispatcher
+// is generated for it, the interpreter's pointer is set with it), so the Off instance has no test of
+// the mode in it. Instances exist for Off, Lockstep and Threaded.
+template <IopThreadMode M>
+extern void _cpuEventTest_Shared();
+
+// The unchanged name, for internal use by the Dynarecs and Ints inside R5900. It is the Off instance:
+// the x86 recompilers call it exactly as they always did (x86 resolves every IOP thread mode to Off),
+// and the ARM64 JIT and interpreter call the instance of the mode in effect. Inline, so no second
+// copy of the event test is built where nothing calls it.
+inline void _cpuEventTest_Shared()
+{
+	_cpuEventTest_Shared<IopThreadMode::Off>();
+}
+
+using CpuEventTestFn = void (*)();
+/// The event test instance for `mode`.
+CpuEventTestFn cpuEventTestFor(IopThreadMode mode);
+
+/// The interpreter's event test calls this. It is the instance for the mode in effect; the IOP
+/// thread code sets it together with the mode.
+extern CpuEventTestFn g_intEventTestShared;
+
+/// What the IOP does with a slice once the EE has settled its books: its CPU runs the budget if it
+/// has work, then its event test. In Lockstep the IOP thread runs this while the EE waits.
+void iopRunSliceOnIopThread();
 
 extern void cpuTestINTCInts();
 extern void cpuTestDMACInts();
 extern void cpuTestTIMRInts();
+extern void cpuTestIntsAfterStatusChange();
 
 // breakpoint code shared between interpreter and recompiler
 int isMemcheckNeeded(u32 pc);

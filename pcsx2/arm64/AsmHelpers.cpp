@@ -7,6 +7,13 @@
 #include "common/BitUtils.h"
 #include "common/Console.h"
 #include "common/HostSys.h"
+#include "common/Timer.h"
+
+#include <algorithm>
+
+#ifdef __APPLE__
+#include "common/Darwin/DarwinMisc.h"
+#endif
 
 const vixl::aarch64::Register& armWRegister(int n)
 {
@@ -58,7 +65,9 @@ const vixl::aarch64::VRegister& armQRegister(int n)
 	return *regs[n];
 }
 
-
+// Opt-in only (matches origin/master): uncomment to compile vixl's
+// PrintDisassembler/Decoder for armDisassembleAndDumpCode. Off by default so
+// the disassembler TUs and statics don't ship in normal builds.
 //#define INCLUDE_DISASSEMBLER
 
 #ifdef INCLUDE_DISASSEMBLER
@@ -71,6 +80,7 @@ thread_local a64::MacroAssembler* armAsm;
 thread_local u8* armAsmPtr;
 thread_local size_t armAsmCapacity;
 thread_local ArmConstantPool* armConstantPool;
+thread_local ArmAddressRecorder* armAddressRecorder;
 
 #ifdef INCLUDE_DISASSEMBLER
 static std::mutex armDisasmMutex;
@@ -96,14 +106,65 @@ void armAlignAsmPtr()
 	armAsmPtr = new_ptr;
 }
 
+// Placement-new the per-block MacroAssembler into a thread_local buffer
+// instead of heap new/delete per JIT block: one fewer alloc/free pair on
+// every block compile, and it sidesteps Android scudo tag/header corruption
+// seen on this exact pattern (ARMSX2, Tyler Bochard, 1c1d0b880). The
+// pxAssert(!armAsm) single-active-per-thread invariant (armAsm itself is
+// thread_local — MTVU compiles VU1 on its own thread) makes the single
+// buffer safe. (AX-10)
+alignas(vixl::aarch64::MacroAssembler) static thread_local u8 s_armAsmStorage[sizeof(vixl::aarch64::MacroAssembler)];
+
+// iOS W^X (ported from ARMSX2 master's aR* recompilers): under the iOS 26
+// dual-map JIT modes (DarwinMisc::JitMode::LuckTXM / LuckNoTXM) the code
+// region is mapped twice — RX at the address we execute and hand out, RW at
+// rx + g_code_rw_offset. Every byte written into the region must go through
+// the RW alias; all displacement math, recorded pointers, and icache flushes
+// stay in RX space. On Legacy-mode iOS and on macOS/Simulator the offset is 0
+// and this is an identity (writability there comes from the mprotect toggle /
+// pthread_jit_write_protect_np inside Begin/EndCodeWrite[Range]). Gated on
+// __APPLE__ rather than TARGET_OS_IPHONE so a forced dual-map on macOS
+// (ARMSX2_FORCE_DUAL_MAP=1, CI-only) exercises the alias paths; production
+// macOS always has offset 0, so behavior there is unchanged.
+u8* armGetWritableCodePtr(u8* rx_ptr)
+{
+#ifdef __APPLE__
+	// The alias translation applies only to addresses inside the dual-mapped
+	// JIT region (SetJitRange = the MmapCodeDualMap arena). Anything else —
+	// the Arm64BaseBlocks link tests patch static buffers, for instance —
+	// writes untranslated. GetJitBase() is 0 when no region exists, which
+	// makes the range test fail and this an identity.
+	const uintptr_t p = reinterpret_cast<uintptr_t>(rx_ptr);
+	if (DarwinMisc::g_code_rw_offset != 0 && p >= DarwinMisc::GetJitBase() && p < DarwinMisc::GetJitEnd())
+		return rx_ptr + DarwinMisc::g_code_rw_offset;
+	return rx_ptr;
+#else
+	return rx_ptr;
+#endif
+}
+
+// Write-window bookkeeping for iOS Legacy mode (mprotect-toggle W^X):
+// BeginCodeWriteRange flips only [start, start+size) to RW so the rest of the
+// region — including the JIT frames we will return into — stays executable.
+// A no-op on every other platform/mode. Window size mirrors ARMSX2 master.
+static thread_local u8* s_arm_block_start = nullptr;
+static thread_local size_t s_arm_block_write_size = 0;
+static constexpr size_t ARM64_CODE_WRITE_WINDOW = 1024 * 1024;
+
 u8* armStartBlock()
 {
 	armAlignAsmPtr();
 
-	HostSys::BeginCodeWrite();
+	s_arm_block_start = armAsmPtr;
+	s_arm_block_write_size = (armAsmCapacity < ARM64_CODE_WRITE_WINDOW) ? armAsmCapacity : ARM64_CODE_WRITE_WINDOW;
+	HostSys::BeginCodeWriteRange(s_arm_block_start, s_arm_block_write_size);
 
 	pxAssert(!armAsm);
-	armAsm = new vixl::aarch64::MacroAssembler(static_cast<vixl::byte*>(armAsmPtr), armAsmCapacity);
+	// The MacroAssembler's buffer is the WRITABLE alias; armAsmPtr stays the
+	// RX address, so armGetCurrentCodePointer() (= armAsmPtr + cursor) and
+	// every displacement computed from it remain in execute space.
+	armAsm = new (s_armAsmStorage) vixl::aarch64::MacroAssembler(
+		static_cast<vixl::byte*>(armGetWritableCodePtr(armAsmPtr)), armAsmCapacity);
 	armAsm->GetScratchVRegisterList()->Remove(31);
 	armAsm->GetScratchRegisterList()->Remove(RSCRATCHADDR.GetCode());
 	return armAsmPtr;
@@ -118,16 +179,146 @@ u8* armEndBlock()
 	const u32 size = static_cast<u32>(armAsm->GetSizeOfCodeGenerated());
 	pxAssert(size < armAsmCapacity);
 
-	delete armAsm;
+	armAsm->~MacroAssembler();
 	armAsm = nullptr;
 
-	HostSys::EndCodeWrite();
+	HostSys::EndCodeWriteRange(s_arm_block_start, s_arm_block_write_size);
 
 	HostSys::FlushInstructionCache(armAsmPtr, size);
 
+	s_arm_block_start = nullptr;
+	s_arm_block_write_size = 0;
 	armAsmPtr = armAsmPtr + size;
 	armAsmCapacity -= size;
 	return armAsmPtr;
+}
+
+// Patch one instruction word at `site`, handling W^X itself instead of
+// trusting the caller to hold a write scope — link sites in earlier blocks
+// sit in windows armStartBlock never opened, which is a SIGBUS on iOS
+// Legacy mode. Pages inside the open emit window are stored to directly
+// (the previous block's link site often shares a page with the current
+// block's start, and RX-flipping that mid-emit would kill the compile);
+// anything else gets its own page-granular Begin/EndCodeWriteRange.
+// Aligned 4-byte stores are atomic on AArch64, and mprotect is fine from
+// the Mach exception-handler thread, so the fastmem-fault path can use it.
+void armPatchCodeWord(void* site, u32 instr)
+{
+	u8* const rx_site = static_cast<u8*>(site);
+
+	bool in_open_window = false;
+	if (s_arm_block_start)
+	{
+		static const uintptr_t page_mask = []() {
+			size_t page_size = HostSys::GetRuntimePageSize();
+			if (page_size == 0)
+				page_size = 4096;
+			return ~(static_cast<uintptr_t>(page_size) - 1);
+		}();
+
+		const uintptr_t site_page = reinterpret_cast<uintptr_t>(rx_site) & page_mask;
+		const uintptr_t first_page = reinterpret_cast<uintptr_t>(s_arm_block_start) & page_mask;
+		const uintptr_t last_page =
+			(reinterpret_cast<uintptr_t>(s_arm_block_start) + s_arm_block_write_size - 1) & page_mask;
+		in_open_window = (site_page >= first_page && site_page <= last_page);
+	}
+
+	if (!in_open_window)
+		HostSys::BeginCodeWriteRange(rx_site, sizeof(u32));
+	*reinterpret_cast<volatile u32*>(armGetWritableCodePtr(rx_site)) = instr;
+	if (!in_open_window)
+		HostSys::EndCodeWriteRange(rx_site, sizeof(u32));
+}
+
+// The granule the cache-maintenance ops work on, read from CTR_EL0. This is a
+// different question from HostSys::GetRuntimeCacheLineSize(), which reports the
+// largest DATA line size so structures can be padded against false sharing;
+// what a CMO needs is the architected minimum line, and using the larger of the
+// two would skip lines. IminLine is CTR_EL0 bits 3:0 and DminLine bits 19:16,
+// both log2 of a count of 4-byte words. Take the smaller so one address list
+// covers both loops — a coarser line just gets its CMO issued more than once,
+// which is redundant, not wrong.
+//
+// Not on Darwin. XNU does not expose CTR_EL0 to EL0, so the read is an illegal
+// instruction there — recompiler_tests died on it in CI the first time the
+// pass ran on macOS. The Darwin flusher below never issues a CMO itself; it
+// hands sys_icache_invalidate ranges built from these lines, and any granule
+// that covers the patched word gives a correct range. 64 is the smallest line
+// any Apple core has shipped with, so the runs it builds are no coarser than
+// they need to be.
+static size_t armCodePatchGranule()
+{
+#ifdef __APPLE__
+	return 64;
+#else
+	static const size_t granule = []() -> size_t {
+		u64 ctr = 0;
+		__asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+		const size_t dline = static_cast<size_t>(4) << ((ctr >> 16) & 0xf);
+		const size_t iline = static_cast<size_t>(4) << (ctr & 0xf);
+		return std::min(dline, iline);
+	}();
+	return granule;
+#endif
+}
+
+void ArmCodePatchFlusher::Note(const void* site)
+{
+	const uintptr_t line = reinterpret_cast<uintptr_t>(site) & ~(armCodePatchGranule() - 1);
+	// Sites arrive in increasing code order within an arena, and the ones a
+	// single block emits sit a few instructions apart, so checking only the
+	// previous entry collapses most of the repeats. A duplicate that slips
+	// through costs one redundant CMO pair, not correctness.
+	if (!m_lines.empty() && m_lines.back() == line)
+		return;
+	m_lines.push_back(line);
+}
+
+void ArmCodePatchFlusher::Finish()
+{
+	if (m_lines.empty())
+		return;
+
+#ifdef __APPLE__
+	// sys_icache_invalidate (what HostSys::FlushInstructionCache calls here) is
+	// the sanctioned interface on Darwin and the only one that stays correct
+	// under the iOS dual-map and Legacy W^X modes, so this path coalesces the
+	// touched lines into runs and flushes each run instead of issuing CMOs by
+	// hand. One call per run rather than one per word; a run costs an
+	// invalidate of the gaps inside it, which is why the gap cap is a page.
+	std::sort(m_lines.begin(), m_lines.end());
+	const size_t granule = armCodePatchGranule();
+	constexpr uintptr_t kMaxGap = 4096;
+
+	uintptr_t lo = m_lines[0];
+	uintptr_t hi = m_lines[0] + granule;
+	for (size_t i = 1; i < m_lines.size(); i++)
+	{
+		if (m_lines[i] - hi <= kMaxGap)
+		{
+			hi = m_lines[i] + granule;
+			continue;
+		}
+		HostSys::FlushInstructionCache(reinterpret_cast<void*>(lo), static_cast<u32>(hi - lo));
+		lo = m_lines[i];
+		hi = m_lines[i] + granule;
+	}
+	HostSys::FlushInstructionCache(reinterpret_cast<void*>(lo), static_cast<u32>(hi - lo));
+#else
+	// Clean every touched line to the point of unification, one barrier, then
+	// invalidate all of them for instruction fetch, then the closing pair. The
+	// `dsb ish` between the two loops is architecturally required — the clean
+	// has to have completed before the invalidate — and it is exactly the
+	// barrier a per-site flush would pay once per word instead of once per set.
+	for (const uintptr_t line : m_lines)
+		__asm__ __volatile__("dc cvau, %0" : : "r"(line) : "memory");
+	__asm__ __volatile__("dsb ish" : : : "memory");
+	for (const uintptr_t line : m_lines)
+		__asm__ __volatile__("ic ivau, %0" : : "r"(line) : "memory");
+	__asm__ __volatile__("dsb ish\n\tisb" : : : "memory");
+#endif
+
+	m_lines.clear();
 }
 
 void armDisassembleAndDumpCode(const void* ptr, size_t size)
@@ -136,15 +327,54 @@ void armDisassembleAndDumpCode(const void* ptr, size_t size)
 	std::unique_lock lock(armDisasmMutex);
 	if (!armDisasm)
 	{
-		armDisasm = std::make_unique<a64::PrintDisassembler>(stderr);
+		std::FILE* logFile = Log::GetFileLogHandle();
+		armDisasm = std::make_unique<a64::PrintDisassembler>(logFile ? logFile : stderr);
 		armDisasmDecoder = std::make_unique<a64::Decoder>();
 		armDisasmDecoder->AppendVisitor(armDisasm.get());
 	}
 
-	armDisasmDecoder->Decode(static_cast<const vixl::aarch64::Instruction*>(ptr), static_cast<const vixl::aarch64::Instruction*>(ptr) + size);
+	const auto* start = reinterpret_cast<const vixl::aarch64::Instruction*>(ptr);
+	const auto* end = reinterpret_cast<const vixl::aarch64::Instruction*>(static_cast<const u8*>(ptr) + size);
+	armDisasmDecoder->Decode(start, end);
 #else
 	Console.Error("Not compiled with INCLUDE_DISASSEMBLER");
 #endif
+}
+
+u32 armMovRunWidth(u64 value)
+{
+	u32 width = 1;
+	for (u32 hw = 1; hw < 4; hw++)
+	{
+		if ((value >> (16 * hw)) & 0xFFFFu)
+			width = hw + 1;
+	}
+	return width;
+}
+
+void armEmitMovRun(const vixl::aarch64::Register& reg, u64 value, u32 width)
+{
+	pxAssert(reg.IsX() && width >= 1 && width <= 4);
+	pxAssert(width == 4 || (value >> (16 * width)) == 0);
+	vixl::ExactAssemblyScope guard(armAsm, width * 4);
+	armAsm->movz(reg, value & 0xFFFF, 0);
+	for (u32 hw = 1; hw < width; hw++)
+		armAsm->movk(reg, (value >> (16 * hw)) & 0xFFFF, 16 * hw);
+}
+
+// Recorder path for an address materialized as an immediate. Returns false
+// when the recorder cannot relocate it (it has then failed the episode) and
+// the caller should emit its default form.
+static bool armEmitRecordedMovRun(const vixl::aarch64::Register& reg, const void* addr)
+{
+	const ArmAddressRecorder::AddressClass c = armAddressRecorder->ClassifyAddress(addr);
+	if (!c.relocatable)
+		return false;
+	const u64 v = reinterpret_cast<uintptr_t>(addr);
+	const u32 width = std::max(c.minMovWidth, armMovRunWidth(v));
+	armEmitMovRun(reg, v, width);
+	armAddressRecorder->OnMovRun(armGetCurrentCodePointer() - width * 4, width, addr);
+	return true;
 }
 
 void armEmitJmp(const void* ptr, bool force_inline)
@@ -162,14 +392,36 @@ void armEmitJmp(const void* ptr, bool force_inline)
 
 	if (use_blr)
 	{
-		armAsm->Mov(RXVIXLSCRATCH, reinterpret_cast<uintptr_t>(ptr));
+		if (!armAddressRecorder || !armEmitRecordedMovRun(RXVIXLSCRATCH, ptr))
+			armAsm->Mov(RXVIXLSCRATCH, reinterpret_cast<uintptr_t>(ptr));
 		armAsm->Br(RXVIXLSCRATCH);
 	}
 	else
 	{
-		a64::SingleEmissionCheckScope guard(armAsm);
-		armAsm->b(displacement);
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->b(displacement);
+		}
+		// Record after emission: the scope entry may flush a pending vixl
+		// literal pool, so the insn address is only known once it's out.
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel26);
 	}
+}
+
+void armEmitJmpPtr(void* code_address, const void* target, bool flush_icache)
+{
+	// Same single-word B rewrite + cache maintenance protocol as
+	// Arm64BaseBlocks::PatchAtomic / recPatchIslandB: a 4-byte aligned word
+	// store is atomic on AArch64, so concurrent execution of the old branch
+	// is safe.
+	const intptr_t off = reinterpret_cast<intptr_t>(target) - reinterpret_cast<intptr_t>(code_address);
+	pxAssertRel((off & 3) == 0, "armEmitJmpPtr: branch offset not 4-byte aligned");
+	const intptr_t imm26 = off >> 2;
+	pxAssertRel(imm26 >= -(1 << 25) && imm26 < (1 << 25), "armEmitJmpPtr: branch offset out of B imm26 range");
+	armPatchCodeWord(code_address, 0x14000000u | (static_cast<u32>(imm26) & 0x03FFFFFFu));
+	if (flush_icache)
+		HostSys::FlushInstructionCache(code_address, 4);
 }
 
 void armEmitCall(const void* ptr, bool force_inline)
@@ -187,13 +439,18 @@ void armEmitCall(const void* ptr, bool force_inline)
 
 	if (use_blr)
 	{
-		armAsm->Mov(RXVIXLSCRATCH, reinterpret_cast<uintptr_t>(ptr));
+		if (!armAddressRecorder || !armEmitRecordedMovRun(RXVIXLSCRATCH, ptr))
+			armAsm->Mov(RXVIXLSCRATCH, reinterpret_cast<uintptr_t>(ptr));
 		armAsm->Blr(RXVIXLSCRATCH);
 	}
 	else
 	{
-		a64::SingleEmissionCheckScope guard(armAsm);
-		armAsm->bl(displacement);
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->bl(displacement);
+		}
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel26);
 	}
 }
 
@@ -204,8 +461,12 @@ void armEmitCbnz(const vixl::aarch64::Register& reg, const void* ptr)
 	//pxAssert(Common::IsAligned(jump_distance, 4));
 	if (a64::Instruction::IsValidImmPCOffset(a64::CompareBranchType, jump_distance >> 2))
 	{
-		a64::SingleEmissionCheckScope guard(armAsm);
-		armAsm->cbnz(reg, jump_distance >> 2);
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->cbnz(reg, jump_distance >> 2);
+		}
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel19);
 	}
 	else
 	{
@@ -216,6 +477,8 @@ void armEmitCbnz(const vixl::aarch64::Register& reg, const void* ptr)
 		const s64 new_jump_distance =
 			static_cast<s64>(reinterpret_cast<intptr_t>(ptr) - reinterpret_cast<intptr_t>(armGetCurrentCodePointer()));
 		armAsm->b(new_jump_distance >> 2);
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel26);
 		armAsm->bind(&branch_not_taken);
 	}
 }
@@ -226,10 +489,16 @@ void armEmitCondBranch(a64::Condition cond, const void* ptr)
 		static_cast<s64>(reinterpret_cast<intptr_t>(ptr) - reinterpret_cast<intptr_t>(armGetCurrentCodePointer()));
 	//pxAssert(Common::IsAligned(jump_distance, 4));
 
+	// A recorded B.cond keeps its short form: the recorder logs it and the
+	// hydrator re-checks the ±1MB reach at the new placement.
 	if (a64::Instruction::IsValidImmPCOffset(a64::CondBranchType, jump_distance >> 2))
 	{
-		a64::SingleEmissionCheckScope guard(armAsm);
-		armAsm->b(jump_distance >> 2, cond);
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->b(jump_distance >> 2, cond);
+		}
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel19);
 	}
 	else
 	{
@@ -240,6 +509,8 @@ void armEmitCondBranch(a64::Condition cond, const void* ptr)
 		const s64 new_jump_distance =
 			static_cast<s64>(reinterpret_cast<intptr_t>(ptr) - reinterpret_cast<intptr_t>(armGetCurrentCodePointer()));
 		armAsm->b(new_jump_distance >> 2);
+		if (armAddressRecorder)
+			armAddressRecorder->OnBranch(armGetCurrentCodePointer() - 4, ptr, ArmAddressRecorder::BranchForm::Rel26);
 		armAsm->bind(&branch_not_taken);
 	}
 }
@@ -248,6 +519,18 @@ void armMoveAddressToReg(const vixl::aarch64::Register& reg, const void* addr)
 {
 	// psxAsm->Mov(reg, static_cast<u64>(reinterpret_cast<uintptr_t>(addr)));
 	pxAssert(reg.IsX());
+
+	// A recorded address that ADRP may not carry (a heap object: its low 12
+	// bits move too) goes straight to the patchable MOVZ/MOVK run.
+	if (armAddressRecorder)
+	{
+		const ArmAddressRecorder::AddressClass c = armAddressRecorder->ClassifyAddress(addr);
+		if (c.relocatable && !c.allowAdrp)
+		{
+			armEmitRecordedMovRun(reg, addr);
+			return;
+		}
+	}
 
 	const void* current_code_ptr_page = reinterpret_cast<const void*>(
 		reinterpret_cast<uintptr_t>(armGetCurrentCodePointer()) & ~static_cast<uintptr_t>(0xFFF));
@@ -261,7 +544,14 @@ void armMoveAddressToReg(const vixl::aarch64::Register& reg, const void* addr)
 			a64::SingleEmissionCheckScope guard(armAsm);
 			armAsm->adrp(reg, page_displacement);
 		}
-		armAsm->Add(reg, reg, page_offset);
+		if (armAddressRecorder)
+			armAddressRecorder->OnAdrp(armGetCurrentCodePointer() - 4, addr);
+		// Always emit the add, even for page-aligned addresses: a lone ADRP followed by a load or store through
+		// it can hit Cortex-A53 erratum 843419, and the linker fix doesn't cover JIT code.
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->add(reg, reg, page_offset);
+		}
 	}
 	else if (vixl::IsInt21(page_displacement) && a64::Assembler::IsImmLogical(page_offset, 64))
 	{
@@ -269,11 +559,14 @@ void armMoveAddressToReg(const vixl::aarch64::Register& reg, const void* addr)
 			a64::SingleEmissionCheckScope guard(armAsm);
 			armAsm->adrp(reg, page_displacement);
 		}
+		if (armAddressRecorder)
+			armAddressRecorder->OnAdrp(armGetCurrentCodePointer() - 4, addr);
 		armAsm->Orr(reg, reg, page_offset);
 	}
 	else
 	{
-		armAsm->Mov(reg, reinterpret_cast<uintptr_t>(addr));
+		if (!armAddressRecorder || !armEmitRecordedMovRun(reg, addr))
+			armAsm->Mov(reg, reinterpret_cast<uintptr_t>(addr));
 	}
 }
 
@@ -370,7 +663,6 @@ void armEmitVTBL(const vixl::aarch64::VRegister& dst, const vixl::aarch64::VRegi
 	armAsm->Tbl(dst.V16B(), RQSCRATCH.V16B(), RQSCRATCH2.V16B(), tbl.V16B());
 }
 
-
 void ArmConstantPool::Init(void* ptr, u32 capacity)
 {
 	m_base_ptr = static_cast<u8*>(ptr);
@@ -412,7 +704,11 @@ u8* ArmConstantPool::GetJumpTrampoline(const void* target)
 		return nullptr;
 	}
 
-	a64::MacroAssembler masm(static_cast<vixl::byte*>(m_base_ptr + offset), m_capacity - offset);
+	u8* const trampoline_ptr = m_base_ptr + offset;
+	static constexpr size_t TRAMPOLINE_WRITE_WINDOW = 64;
+	HostSys::BeginCodeWriteRange(trampoline_ptr, TRAMPOLINE_WRITE_WINDOW);
+	// Emit into the RW alias; trampoline_ptr (RX) is what callers branch to.
+	a64::MacroAssembler masm(static_cast<vixl::byte*>(armGetWritableCodePtr(trampoline_ptr)), m_capacity - offset);
 	masm.Mov(RXVIXLSCRATCH, reinterpret_cast<intptr_t>(target));
 	masm.Br(RXVIXLSCRATCH);
 	masm.FinalizeCode();
@@ -421,9 +717,10 @@ u8* ArmConstantPool::GetJumpTrampoline(const void* target)
 	m_jump_targets.emplace(target, offset);
 	m_used = offset + static_cast<u32>(masm.GetSizeOfCodeGenerated());
 
-	HostSys::FlushInstructionCache(reinterpret_cast<void*>(m_base_ptr + offset), m_used - offset);
+	HostSys::EndCodeWriteRange(trampoline_ptr, m_used - offset);
+	HostSys::FlushInstructionCache(reinterpret_cast<void*>(trampoline_ptr), m_used - offset);
 
-	return m_base_ptr + offset;
+	return trampoline_ptr;
 }
 
 u8* ArmConstantPool::GetLiteral(u64 value)
@@ -441,9 +738,12 @@ u8* ArmConstantPool::GetLiteral(const u128& value)
 		return nullptr;
 
 	const u32 offset = Common::AlignUpPow2(m_used, 16);
-	std::memcpy(&m_base_ptr[offset], &value, sizeof(value));
+	u8* const literal_ptr = &m_base_ptr[offset];
+	HostSys::BeginCodeWriteRange(literal_ptr, sizeof(value));
+	std::memcpy(armGetWritableCodePtr(literal_ptr), &value, sizeof(value));
+	HostSys::EndCodeWriteRange(literal_ptr, sizeof(value));
 	m_used = offset + sizeof(value);
-	return m_base_ptr + offset;
+	return literal_ptr;
 }
 
 u8* ArmConstantPool::GetLiteral(const u8* bytes, size_t len)
@@ -452,6 +752,20 @@ u8* ArmConstantPool::GetLiteral(const u8* bytes, size_t len)
 	u128 table_u128 = {};
 	std::memcpy(table_u128._u8, bytes, len);
 	return GetLiteral(table_u128);
+}
+
+u8* ArmConstantPool::GetBlob(const u8* bytes, size_t len)
+{
+	const u32 offset = Common::AlignUpPow2(m_used, 8);
+	if (offset + len > m_capacity)
+		return nullptr;
+
+	u8* const blob_ptr = &m_base_ptr[offset];
+	HostSys::BeginCodeWriteRange(blob_ptr, len);
+	std::memcpy(armGetWritableCodePtr(blob_ptr), bytes, len);
+	HostSys::EndCodeWriteRange(blob_ptr, len);
+	m_used = offset + static_cast<u32>(len);
+	return blob_ptr;
 }
 
 void ArmConstantPool::EmitLoadLiteral(const vixl::aarch64::CPURegister& reg, const u8* literal) const

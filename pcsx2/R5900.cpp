@@ -15,12 +15,17 @@
 
 #include "Hardware.h"
 #include "IPU/IPUdma.h"
+#include "IopHw.h"
 
 #include "Elfheader.h"
 #include "CDVD/CDVD.h"
 #include "Patch.h"
 #include "GameDatabase.h"
 #include "GSDumpReplayer.h"
+#include "IopThread/IopThreadMode.h"
+#include "IopThread/EeBridge.h"
+#include "IopThread/IopBridge.h"
+#include "IopThread/OwnerAsserts.h"
 
 #include "DebugTools/Breakpoints.h"
 #include "DebugTools/MIPSAnalyst.h"
@@ -28,6 +33,8 @@
 #include "R5900OpcodeTables.h"
 
 #include "fmt/format.h"
+
+#include <cstdlib>
 
 using namespace R5900;	// for R5900 disasm tools
 
@@ -40,9 +47,10 @@ cachedTlbs_t cachedTlbs;
 
 R5900cpu *Cpu = NULL;
 
-static constexpr uint eeWaitCycles = 3072;
+static constexpr uint eeWaitCycles = IopThread::kEeWaitCycles;
 
 bool eeEventTestIsActive = false;
+
 EE_intProcessStatus eeRunInterruptScan = INT_NOT_RUNNING;
 
 u32 g_eeloadMain = 0, g_eeloadExec = 0, g_osdsys_str = 0;
@@ -74,7 +82,12 @@ void cpuReset()
 	EEsCycle = 0;
 	EEoCycle = cpuRegs.cycle;
 
-	psxReset();
+	// C18: the reset writes the IOP's registers and devices. A VM reset holds the IOP around this
+	// already; boot calls it before the IOP thread exists. The hold is for whoever calls it next.
+	{
+		IopBridge::EmuHold hold(IopThread::HoldKind::Lifecycle);
+		psxReset();
+	}
 	pgifInit();
 
 	extern void Deci2Reset();		// lazy, no good header for it yet.
@@ -160,14 +173,23 @@ __ri void cpuException(u32 code, u32 bd)
 		cpuRegs.pc = 0x80000000 + offset;
 	else
 		cpuRegs.pc = 0xBFC00200 + offset;
-
 	cpuUpdateOperationMode();
 }
 
 void cpuTlbMiss(u32 addr, u32 bd, u32 excode)
 {
-	// Avoid too much spamming on the interpreter
-	if (Cpu != &intCpu || IsDebugBuild) {
+	// Avoid too much spamming. On x86 the recompiler uses CancelInstruction and
+	// seldom reaches here, so logging the rec path is cheap; on arm64 every rec
+	// TLB miss is funneled through this function (see s_recTlbMissOccurred below),
+	// so logging the rec path would spam Release on every miss. Gate the arm64
+	// rec path on debug builds, matching the original "don't spam on interp"
+	// intent. (vtlb_Miss still logs the first 50 in Release for triage.)
+#ifdef __aarch64__
+	const bool log_tlb_miss = IsDebugBuild;
+#else
+	const bool log_tlb_miss = (Cpu != &intCpu) || IsDebugBuild;
+#endif
+	if (log_tlb_miss) {
 		Console.Error("cpuTlbMiss pc:%x, cycl:%llx, addr: %x, status=%x, code=%x",
 				cpuRegs.pc, cpuRegs.cycle, addr, cpuRegs.CP0.n.Status.val, excode);
 	}
@@ -177,8 +199,30 @@ void cpuTlbMiss(u32 addr, u32 bd, u32 excode)
 	cpuRegs.CP0.n.Context |= (addr >> 9) & 0x007FFFF0;
 	cpuRegs.CP0.n.EntryHi = (addr & 0xFFFFE000) | (cpuRegs.CP0.n.EntryHi & 0x1FFF);
 
-	cpuRegs.pc -= 4;
+	// The interpreter advances cpuRegs.pc past the current instruction
+	// before executing it, so pc -= 4 gets back to the faulting instruction.
+	// The recompiler's FLUSH_PC writes the current instruction's PC
+	// (not advanced), so we must NOT subtract 4 in that case.
+	const bool isRec = (Cpu != &intCpu);
+	if (!isRec)
+		cpuRegs.pc -= 4;
+
 	cpuException(excode, bd);
+
+	// For the ARM64 recompiler: set a flag so the JIT block can detect the
+	// exception after the interpreter call returns and dispatch to the
+	// exception vector (recEmitInterpTlbMissCheck). We don't use
+	// CancelInstruction (longjmp) because that disrupts cycle counting and
+	// timing. The x86 recompiler uses CancelInstruction instead.
+#ifdef __aarch64__
+	if (isRec)
+	{
+		// Defined in the arm64 EE recompiler TU; the dispatcher reads it after
+		// this call to route the block to the exception vector.
+		extern u32 s_recTlbMissOccurred;
+		s_recTlbMissOccurred = 1;
+	}
+#endif
 }
 
 void cpuTlbMissR(u32 addr, u32 bd) {
@@ -240,6 +284,15 @@ __fi void cpuClearInt( uint i )
 	pxAssume( i < 32 );
 	cpuRegs.interrupt &= ~(1 << i);
 	cpuRegs.dmastall &= ~(1 << i);
+}
+
+// An unmasked INTC cause, an unmasked DMAC channel cause or a DMAC bus error: the only states in which
+// intcInterrupt() or dmacInterrupt() does anything. The event test looks at this before calling them, and
+// cpuTestIntsAfterStatusChange() before asking for an event test.
+static __fi bool cpuIntcDmacCausePending()
+{
+	return (psHu32(INTC_STAT) & psHu32(INTC_MASK)) |
+		(psHu16(DMAC_STAT + 2) & psHu16(DMAC_STAT)) | (psHu16(DMAC_STAT) & 0x8000);
 }
 
 static __fi void TESTINT( u8 n, void (*callback)() )
@@ -357,23 +410,50 @@ static bool cpuIntsEnabled(int Interrupt)
 		!cpuRegs.CP0.n.Status.b.EXL && (cpuRegs.CP0.n.Status.b.ERL == 0);
 }
 
-// Shared portion of the branch test, called from both the Interpreter
-// and the recompiler.  (moved here to help alleviate redundant code)
-__fi void _cpuEventTest_Shared()
+#ifdef PCSX2_RECOMPILER_TESTS
+// Twin-run tooling (ee_divtrace FingerprintSystem): how many EE event tests
+// ran and how many IOP time slices they handed out. Two builds that claim
+// identical emulated timing must agree on both at every frame.
+u64 g_twinEeEventTests = 0;
+u64 g_twinIopSlices = 0;
+#endif
+
+// What the IOP does with a slice, after the EE has settled its books: run its CPU for the budget
+// if it has work, then its event test. This is the second half of iopRunSliceForEE() below; in
+// Lockstep the IOP thread runs it while the EE waits in the handoff.
+void iopRunSliceOnIopThread()
 {
-	eeEventTestIsActive = true;
-	cpuRegs.nextEventCycle = cpuRegs.cycle + eeWaitCycles;
-	cpuRegs.lastEventCycle = cpuRegs.cycle;
-	// ---- INTC / DMAC (CPU-level Exceptions) -----------------
-	// Done first because exceptions raised during event tests need to be postponed a few
-	// cycles (fixes Grandia II [PAL], which does a spin loop on a vsync and expects to
-	// be able to read the value before the exception handler clears it).
+	// ExecuteBlock and iopEventTest are IOP-side entries. Neither carries the assert itself: they run
+	// up to 18,000 times a frame in Off, where this function is not used.
+	IOP_SIDE_ASSERT();
 
-	uint mask = intcInterrupt() | dmacInterrupt();
-	if (cpuIntsEnabled(mask))
-		cpuException(mask, cpuRegs.branch);
+	if (iopEventAction)
+	{
+		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
+		iopEventAction = false;
+	}
 
-	// ---- IOP -------------
+	iopEventTest();
+}
+
+// The EE hands the IOP a time slice. This is the one place the EE runs IOP code.
+// (crossing C1 of the IOP thread design, section 7.1)
+//
+// Off runs the slice here, on the EE's thread, exactly as before. Lockstep hands it to the IOP
+// thread and waits (design section 6.2); the EE's side of the books is settled first, and the twin
+// counter is counted here, so both match Off. Threaded runs nothing here: the IOP paces itself from
+// the watermark, and the EE only makes sure it is not more than L ahead (W1, design section 4).
+template <IopThreadMode M>
+static __fi void iopRunSliceForEE()
+{
+	if constexpr (M == IopThreadMode::Threaded)
+	{
+		// With no IOP thread (a mode switch or a shutdown in progress) the slice is run here, as Off does,
+		// from the books the thread's stop rewrote.
+		if (IopThread::EeLagWait(cpuRegs.cycle))
+			return;
+	}
+
 	// * It's important to run a iopEventTest before calling ExecuteBlock. This
 	//   is because the IOP does not always perform branch tests before returning
 	//   (during the prev branch) and also so it can act on the state the EE has
@@ -389,21 +469,140 @@ __fi void _cpuEventTest_Shared()
 	if (EEsCycle > 0)
 		iopEventAction = true;
 
+	if constexpr (M == IopThreadMode::Lockstep)
+	{
+		// A Lockstep dispatcher can outlive the thread for a moment (a mode switch or a shutdown);
+		// with no thread the slice is run here, as Off does.
+		if (IopThread::LockstepActive())
+		{
+#ifdef PCSX2_RECOMPILER_TESTS
+			if (iopEventAction)
+				g_twinIopSlices++;
+#endif
+			IopThread::RunLockstepSlice();
+			return;
+		}
+	}
+
 	if (iopEventAction)
 	{
 		//if( EEsCycle < -450 )
 		//	Console.WriteLn( " IOP ahead by: %d cycles", -EEsCycle );
 
+#ifdef PCSX2_RECOMPILER_TESTS
+		g_twinIopSlices++;
+#endif
 		EEsCycle = psxCpu->ExecuteBlock(EEsCycle);
-
 		iopEventAction = false;
 	}
 
 	iopEventTest();
+}
+
+// The EE decides how soon it comes back, from how far behind the IOP is and when the IOP's next
+// event is due. (crossing C2 of the IOP thread design, section 7.1)
+static __fi void eeScheduleForIop()
+{
+	const float mutiplier = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
+	// See R3000A.cpp:PSX_INT for the host-divergence rationale: cast the u32
+	// cycle delta to s32 *before* the float multiply.
+	const s32 iopCyclesUntilEvent = static_cast<s32>(psxRegs.iopNextEventCycle - psxRegs.cycle);
+	const int nextIopEventDeta = static_cast<s32>(iopCyclesUntilEvent * mutiplier);
+	// 8 or more cycles behind and there's an event scheduled
+	if (EEsCycle >= nextIopEventDeta)
+	{
+		// EE's running way ahead of the IOP still, so we should branch quickly to give the
+		// IOP extra timeslices in short order.
+		// Each rapid event is a block exit + recEventTest round-trip on the EE, so this
+		// delta directly sets housekeeping overhead when the EE outruns the IOP.
+		// Env-overridable for A/B benching on target hardware (PCSX2_EE_RAPID_EVENT).
+		static const s32 s_rapidEventDelta = []() {
+			const char* v = std::getenv("PCSX2_EE_RAPID_EVENT");
+			return (v && *v) ? std::atoi(v) : 128;
+		}();
+		cpuSetNextEventDelta(s_rapidEventDelta);
+		//Console.Warning( "EE ahead of the IOP -- Rapid Event!  %d", EEsCycle );
+	}
+	else
+	{
+		// Otherwise IOP is caught up/not doing anything so we can wait for the next event.
+		cpuSetNextEventDelta(nextIopEventDeta - EEsCycle);
+	}
+}
+
+// Shared portion of the branch test, called from both the Interpreter
+// and the recompiler.  (moved here to help alleviate redundant code)
+template <IopThreadMode M>
+__fi void _cpuEventTest_Shared()
+{
+	eeEventTestIsActive = true;
+	cpuRegs.nextEventCycle = cpuRegs.cycle + eeWaitCycles;
+	cpuRegs.lastEventCycle = cpuRegs.cycle;
+
+	// Android's in-game Exit/Reset can flip the VM to Stopping from another
+	// thread while the EE recompiler is in its generated-code event path. Once
+	// Stopping is visible, do not continue into IOP counters/VU sync; return
+	// immediately so the recompiler's outer recEventTest can fastjmp out of
+	// Cpu->Execute(). Without this, PSX-vsync/IOP work can keep running after
+	// the stop latch and the Java shutdown call times out.
+	//
+	// A relaxed load, and the acquire as a fence on the taken path, not GetState()'s acquire load. In
+	// Threaded mode the previous event test ended with a release store (STLR) of the IOP's watermark,
+	// to a line the IOP thread reads, and an acquire load (LDAR) may not complete before an earlier
+	// STLR has: GetState()'s LDAR would wait for that line. Same guarantee: a relaxed load that reads
+	// the release store of Stopping or Shutdown, followed by an acquire fence, synchronizes with that
+	// store. Any other state only means "go on", and nothing below reads data published with it.
+	const VMState vm_state = VMManager::Internal::GetStateForEventTest();
+	if (vm_state == VMState::Stopping || vm_state == VMState::Shutdown)
+	{
+		std::atomic_thread_fence(std::memory_order_acquire);
+		eeEventTestIsActive = false;
+		return;
+	}
+
+	// Threaded: publish where the EE has got and take what the IOP queued for it (the SBUS interrupt, a
+	// pause request), so that the interrupt checks below see it at once.
+	if constexpr (M == IopThreadMode::Threaded)
+		IopThread::EeEventTestBegin(cpuRegs.cycle);
+
+	// ---- INTC / DMAC (CPU-level Exceptions) -----------------
+	// Done first because exceptions raised during event tests need to be postponed a few
+	// cycles (fixes Grandia II [PAL], which does a spin loop on a vsync and expects to
+	// be able to read the value before the exception handler clears it).
+
+	// intcInterrupt() and dmacInterrupt() return 0 and change nothing unless
+	// a cause is pending (cpuIntcDmacCausePending), which on most event tests
+	// none is. Look first. Do not gate on Status: intcInterrupt() latches the
+	// counter HOLD registers whether or not the interrupt is then taken.
+	const uint mask = cpuIntcDmacCausePending() ? (intcInterrupt() | dmacInterrupt()) : 0u;
+	if (mask && cpuIntsEnabled(mask))
+	{
+		cpuException(mask, cpuRegs.branch);
+
+#ifdef __aarch64__
+		// The arm64 rec calls interpreter fallbacks that run this event test
+		// mid-op (doBranch's intEventTest, the branch-likely not-taken arm).
+		// A delivery there arms pc = vector, but the interpreter op then
+		// returns into the block's static flow. Arm the same divert flag the
+		// TLB-miss/CancelInstruction paths use, so the recCall/recBranchCall
+		// sites' recEmitInterpTlbMissCheck exits to DispatcherReg on the
+		// vector pc instead of letting the block bury it. For deliveries on
+		// the normal dispatcher path the flag costs at most one spurious
+		// (architecturally correct) divert at the next interp-call site.
+		if (Cpu != &intCpu)
+		{
+			extern u32 s_recTlbMissOccurred;
+			s_recTlbMissOccurred = 1;
+		}
+#endif
+	}
+
+	// ---- IOP -------------
+	iopRunSliceForEE<M>();
 
 	if (cpuTestCycle(nextStartCounter, nextDeltaCounter))
 	{
-		rcntUpdate();
+		rcntUpdate<M>();
 		_cpuTestPERF();
 	}
 
@@ -431,31 +630,55 @@ __fi void _cpuEventTest_Shared()
 	// ---- VU Sync -------------
 	// We're in a EventTest.  All dynarec registers are flushed
 	// so there is no need to freeze registers here.
-	CpuVU0->ExecuteBlock();
-	CpuVU1->ExecuteBlock();
+	//
+	// BaseVUmicroCPU::ExecuteBlock does nothing for a VU that is not running,
+	// and under MTVU VU1's sync is only Get_MTVUChanges, whatever VPU_STAT
+	// says. Make those tests here, so that the usual case, both VUs idle,
+	// costs no calls.
+	if (VU0.VI[REG_VPU_STAT].UL & 0x1)
+		CpuVU0->ExecuteBlock();
+	if (THREAD_VU1)
+	{
+		// The DMA work above queues VIF1 data for the VU thread without notifying it; notify once
+		// for all of it before returning to guest code.
+		vu1Thread.FlushKick();
+		vu1Thread.Get_MTVUChanges();
+	}
+	else if (VU0.VI[REG_VPU_STAT].UL & 0x100)
+		CpuVU1->ExecuteBlock();
 
 	// ---- Schedule Next Event Test --------------
-	const float mutiplier = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
-	const int nextIopEventDeta = ((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier);
-	// 8 or more cycles behind and there's an event scheduled
-	if (EEsCycle >= nextIopEventDeta)
+	// Threaded: the EE does not look at the IOP's events (C2), unless there is no IOP thread to do the work.
+	if constexpr (M == IopThreadMode::Threaded)
 	{
-		// EE's running way ahead of the IOP still, so we should branch quickly to give the
-		// IOP extra timeslices in short order.
-
-		cpuSetNextEventDelta(48);
-		//Console.Warning( "EE ahead of the IOP -- Rapid Event!  %d", EEsCycle );
+		if (!IopThread::g_thread.IsRunning()) [[unlikely]]
+			eeScheduleForIop();
 	}
 	else
-	{
-		// Otherwise IOP is caught up/not doing anything so we can wait for the next event.
-		cpuSetNextEventDelta(((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier) - EEsCycle);
-	}
+		eeScheduleForIop();
 
 	// Apply vsync and other counter nextCycles
 	cpuSetNextEvent(nextStartCounter, nextDeltaCounter);
 
 	eeEventTestIsActive = false;
+}
+
+template void _cpuEventTest_Shared<IopThreadMode::Off>();
+template void _cpuEventTest_Shared<IopThreadMode::Lockstep>();
+template void _cpuEventTest_Shared<IopThreadMode::Threaded>();
+
+CpuEventTestFn cpuEventTestFor(IopThreadMode mode)
+{
+	switch (mode)
+	{
+		case IopThreadMode::Lockstep:
+			return &_cpuEventTest_Shared<IopThreadMode::Lockstep>;
+		case IopThreadMode::Threaded:
+			return &_cpuEventTest_Shared<IopThreadMode::Threaded>;
+		case IopThreadMode::Off:
+		default:
+			return &_cpuEventTest_Shared<IopThreadMode::Off>;
+	}
 }
 
 __ri void cpuTestINTCInts()
@@ -470,10 +693,7 @@ __ri void cpuTestINTCInts()
 
 	cpuSetNextEventDelta(4);
 	if (eeEventTestIsActive && (psxRegs.iopCycleEE > 0))
-	{
-		psxRegs.iopBreak += psxRegs.iopCycleEE; // record the number of cycles the IOP didn't run.
-		psxRegs.iopCycleEE = 0;
-	}
+		EeBridge::BreakIopSlice();
 }
 
 __fi void cpuTestDMACInts()
@@ -489,10 +709,31 @@ __fi void cpuTestDMACInts()
 
 	cpuSetNextEventDelta(4);
 	if (eeEventTestIsActive && (psxRegs.iopCycleEE > 0))
-	{
-		psxRegs.iopBreak += psxRegs.iopCycleEE; // record the number of cycles the IOP didn't run.
-		psxRegs.iopCycleEE = 0;
-	}
+		EeBridge::BreakIopSlice();
+}
+
+// MTC0 Status, EI and ERET can let a waiting interrupt through, so each asks for an event test 4 cycles on,
+// which takes it. With nothing waiting that test has nothing to do, which is most of the time: on Shadow of
+// the Colossus the BIOS writes Status several times per syscall. So the test is asked for only when it could
+// act:
+//  - an INTC or DMAC cause is pending (cpuIntcDmacCausePending). Not gated on Status: the BIOS returns from
+//    an exception with a Status write (EXL still set) and ERET in one block, and the write's test, due at the
+//    end of that block, is what takes a waiting interrupt at the return address. intcInterrupt() also
+//    latches the counter HOLD registers whatever Status says.
+//  - Status.IM7: the COP0 timer is only looked at inside event tests (_cpuTestTIMR), and not gated on IE.
+//  - an interrupt the threaded IOP has queued for the EE (the SBUS interrupt), which the event test raises at
+//    its top. Threaded runs depend on host timing anyway.
+// Every other way a cause becomes pending asks for its own test (hwIntcIrq, hwDmacIrq, the INTC_MASK and
+// D_STAT writes) or waits for an event test the EE runs anyway. That includes the VU1 thread's flags (GS
+// SIGNAL, FINISH and LABEL, the VU1 E and T bits): they become causes only when an event test applies them,
+// and reading the flag word here would make the schedule, and so a whole MTVU run, depend on when the VU1
+// thread got there. On the console these instructions have no visible effect when nothing is waiting.
+void cpuTestIntsAfterStatusChange()
+{
+	const bool timer = cpuRegs.CP0.n.Status.val & 0x8000;
+	const bool queued = IopThread::GetMode() == IopThreadMode::Threaded && IopThread::g_thread.MayHaveI2E();
+	if (cpuIntcDmacCausePending() || timer || queued)
+		cpuSetNextEventDelta(4);
 }
 
 __fi void cpuTestTIMRInts()
@@ -549,8 +790,7 @@ __fi void CPU_INT( EE_EventType n, s32 ecycle)
 		// If running in the IOP, force it to break immediately into the EE.
 		// the EE's branch test is due to run.
 
-		psxRegs.iopBreak += psxRegs.iopCycleEE; // record the number of cycles the IOP didn't run.
-		psxRegs.iopCycleEE = 0;
+		EeBridge::BreakIopSlice();
 	}
 
 	cpuSetNextEventDelta(cpuRegs.eCycle[n]);
