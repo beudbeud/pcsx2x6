@@ -5,22 +5,22 @@
 
 // clang-format off
 
-#define VM_SIZE 4194304u
-#define HALF_VM_SIZE (VM_SIZE / 2u)
-#define GS_PAGE_SIZE 8192u
-#define GS_BLOCK_SIZE 256u
-#define GS_COLUMN_SIZE 64u
-#define GS_BLOCKS_PER_PAGE (GS_PAGE_SIZE / GS_BLOCK_SIZE)
-
-#define GS_MAX_PAGES (VM_SIZE / GS_PAGE_SIZE)
-#define GS_MAX_BLOCKS (VM_SIZE / GS_BLOCK_SIZE)
-#define GS_MAX_COLUMNS (VM_SIZE / GS_COLUMN_SIZE)
-
 //if defined, will send much info in reply to the API title info queri from PCSX2
 //default should be undefined
 //#define GSTITLEINFO_API_FORCE_VERBOSE
 
 #include "GSVector.h"
+
+constexpr u32 VM_SIZE = 4194304u;
+constexpr u32 HALF_VM_SIZE = (VM_SIZE / 2u);
+constexpr u32 GS_PAGE_SIZE = 8192u;
+constexpr u32 GS_BLOCK_SIZE = 256u;
+constexpr u32 GS_COLUMN_SIZE = 64u;
+constexpr u32 GS_BLOCKS_PER_PAGE = (GS_PAGE_SIZE / GS_BLOCK_SIZE);
+
+constexpr u32 GS_MAX_PAGES =  (VM_SIZE / GS_PAGE_SIZE);
+constexpr u32 GS_MAX_BLOCKS = (VM_SIZE / GS_BLOCK_SIZE);
+constexpr u32 GS_MAX_COLUMNS = (VM_SIZE / GS_COLUMN_SIZE);
 
 #pragma pack(push, 1)
 
@@ -853,6 +853,13 @@ REG64_(GIFReg, TEX1)
 REG_END2
 	bool IsMinLinear() const { return (MMIN == 1) || (MMIN & 4); }
 	bool IsMagLinear() const { return MMAG; }
+
+	/// K in levels. The field is DECLARED SIGNED, so it arrives sign-extended and
+	/// needs nothing but the 1:7:4 scale. Code that sign-extends it a second time
+	/// (`(K ^ 0x800) - 0x800`) turns -32 into -4128 and reads -2 levels as -258,
+	/// which is how a draw with a live mip chain can be read as having an inert
+	/// one.
+	float KLevels() const { return static_cast<float>(K) / 16.0f; }
 REG_END2
 
 REG64_(GIFReg, TEX2)
@@ -1145,7 +1152,16 @@ struct alignas(32) GIFPath
 
 		if (tag.FLG == GIF_FLG_PACKED)
 		{
-			if (regs.eq8(GSVector4i(0x0e0e0e0e)).mask() == (1 << nreg) - 1)
+#if defined(ARCH_ARM64)
+			// Every register nibble is A+D, checked on the packed word to avoid a movemask on NEON.
+			u64 regs64;
+			std::memcpy(&regs64, &src->REGS, sizeof(regs64));
+			const u64 used = (nreg == 16) ? ~0ULL : ((1ULL << (nreg * 4)) - 1);
+			const bool ad_only = ((regs64 ^ 0xEEEEEEEEEEEEEEEEULL) & used) == 0;
+#else
+			const bool ad_only = regs.eq8(GSVector4i(0x0e0e0e0e)).mask() == (1 << nreg) - 1;
+#endif
+			if (ad_only)
 			{
 				type = TYPE_ADONLY;
 			}

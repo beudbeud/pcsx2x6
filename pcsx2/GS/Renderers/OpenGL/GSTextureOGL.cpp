@@ -34,7 +34,7 @@ GSTextureOGL::GSTextureOGL(Type type, int width, int height, int levels, Format 
 	// Bunch of constant parameter
 	switch (m_format)
 	{
-		// 1 Channel integer
+		// 1 channel integer
 		case Format::PrimID:
 			m_gl_format = GL_R32F;
 			m_int_format = GL_RED;
@@ -54,7 +54,7 @@ GSTextureOGL::GSTextureOGL(Type type, int width, int height, int levels, Format 
 			m_int_shift = 1;
 			break;
 
-		// 1 Channel normalized
+		// 1 channel normalized
 		case Format::UNorm8:
 			m_gl_format = GL_R8;
 			m_int_format = GL_RED;
@@ -72,15 +72,29 @@ GSTextureOGL::GSTextureOGL(Type type, int width, int height, int levels, Format 
 
 		// 4 channel normalized
 		case Format::Color:
-		case Format::ColorHQ:
-		case Format::ColorHDR:
 			m_gl_format = GL_RGBA8;
 			m_int_format = GL_RGBA;
 			m_int_type = GL_UNSIGNED_BYTE;
 			m_int_shift = 2;
 			break;
 
+		// 4 channel normalized with 2 bits of alpha
+		case Format::ColorHQ:
+			m_gl_format = GL_RGB10_A2;
+			m_int_format = GL_RGBA;
+			m_int_type = GL_UNSIGNED_INT_2_10_10_10_REV;
+			m_int_shift = 2;
+			break;
+
 		// 4 channel float
+		case Format::ColorHDR:
+			m_gl_format = GL_RGBA16F;
+			m_int_format = GL_RGBA;
+			m_int_type = GL_HALF_FLOAT;
+			m_int_shift = 3;
+			break;
+
+		// 4 channel normalized  
 		case Format::ColorClip:
 			m_gl_format = GL_RGBA16;
 			m_int_format = GL_RGBA;
@@ -192,6 +206,7 @@ bool GSTextureOGL::Update(const GSVector4i& r, const void* data, int pitch, int 
 	// Data upload is rather small typically 64B or 1024B. So don't bother with PBO
 	// and directly send the data to the GL synchronously
 	GSDeviceOGL::GetInstance()->CommitClear(this, true);
+	GSDeviceOGL::GetInstance()->FlushBeforeUpload(this);
 
 	const u32 preferred_pitch = Common::AlignUpPow2(r.width() << m_int_shift, TEXTURE_UPLOAD_PITCH_ALIGNMENT);
 	const u32 map_size = r.height() * preferred_pitch;
@@ -295,6 +310,7 @@ void GSTextureOGL::Unmap()
 	if (m_type == Type::Texture || m_type == Type::RenderTarget)
 	{
 		GSDeviceOGL::GetInstance()->CommitClear(this, true);
+		GSDeviceOGL::GetInstance()->FlushBeforeUpload(this);
 
 		const u32 pitch = Common::AlignUpPow2(m_r_w << m_int_shift, TEXTURE_UPLOAD_PITCH_ALIGNMENT);
 		const u32 upload_size = pitch * m_r_h;

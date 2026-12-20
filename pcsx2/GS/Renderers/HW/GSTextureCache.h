@@ -361,6 +361,11 @@ public:
 		// There is one PaletteKey per Palette, and the hashing and comparison of PaletteKey is done with custom operators PaletteKeyHash and PaletteKeyEqual.
 		std::array<std::unordered_map<PaletteKey, std::shared_ptr<Palette>, PaletteKeyHash, PaletteKeyEqual>, 2> m_maps;
 
+		// Last palette returned for the GS's own CLUT and its read serial, so an unchanged CLUT skips the hash.
+		std::shared_ptr<Palette> m_memo;
+		u32 m_memo_serial = 0;
+		u16 m_memo_pal = 0;
+
 	public:
 		PaletteMap();
 
@@ -546,9 +551,13 @@ public:
 
 	Target* LookupDisplayTarget(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, bool is_feedback);
 
+	/// `held` is the target of the other type the draw already holds: its depth target for a colour lookup, its
+	/// colour target for a depth lookup. The lookup may convert from it but never deletes it.
+	/// `held` is the target of the other type the draw already holds: its depth target for a colour lookup, its
+	/// colour target for a depth lookup. The lookup may convert from it but never deletes it.
 	Target* LookupDrawTarget(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, int type, bool used = true, u32 fbmask = 0,
 		bool preload = GSConfig.PreloadFrameWithGSData, bool preserve_rgb = true, bool preserve_alpha = true,
-		const GSVector4i draw_rc = GSVector4i::zero(), bool is_shuffle = false, bool possible_clear = false, bool preserve_scale = false, GSTextureCache::Source* src = nullptr, GSTextureCache::Target* ds = nullptr, int offset = -1);
+		const GSVector4i draw_rc = GSVector4i::zero(), bool is_shuffle = false, bool possible_clear = false, bool preserve_scale = false, GSTextureCache::Source* src = nullptr, GSTextureCache::Target* held = nullptr, int offset = -1);
 
 	/// Looks up a target in the cache, and only returns it if the BP/BW match exactly.
 	Target* GetExactTarget(u32 BP, u32 BW, int type, u32 end_bp);
@@ -563,12 +572,27 @@ public:
 
 	void InvalidateContainedTargets(u32 start_bp, u32 end_bp, u32 write_psm = PSMCT32, u32 write_bw = 1, u32 fb_mask = 0x00000000, bool ignore_exact = false);
 	void InvalidateVideoMemType(int type, u32 bp, u32 write_psm = PSMCT32, u32 write_fbmsk = 0, bool dirty_only = false);
+	/// Removes `t` as InvalidateVideoMemType removes the target it finds: with the sources made from it, and with
+	/// the dst-matched mark taken off the target of the other type at its block and of its bit depth. Does nothing
+	/// when `t` is not in its list.
+	void InvalidateTarget(Target* t);
 	void InvalidateVideoMemSubTarget(GSTextureCache::Target* rt);
 	void InvalidateVideoMem(const GSOffset& off, const GSVector4i& r, bool target = true);
 	void InvalidateLocalMem(const GSOffset& off, const GSVector4i& r, bool full_flush = false);
 
-	/// Removes any sources which point to the specified target.
-	void InvalidateSourcesFromTarget(const Target* t);
+	/// Removes any sources which point to the specified target, except `keep`, the source a draw holds: when made from
+	/// `t` it stops pointing at `t` and keeps the texture it reads, taking `t`'s when it shares it, so that the draw can
+	/// still read it after `t` is deleted.
+	void InvalidateSourcesFromTarget(Target* t, Source* keep = nullptr);
+
+	/// Whether `src` reads `t`'s texture in place: the texture is the target's, and the source shares it.
+	static bool SourceSharesTargetTexture(const Source* src, const Target* t)
+	{
+		return src && src->m_texture && src->m_texture == t->m_texture;
+	}
+	/// When `src` shares `t`'s texture, it takes the texture for its own (no longer direct or shared), and the caller
+	/// must not recycle it with `t`. A source with a texture of its own keeps it. Returns whether the texture was taken.
+	static bool SourceTakesTargetTexture(Source* src, const Target* t);
 
 	/// Removes any sources which point to the same address as a new target.
 	void ReplaceSourceTexture(Source* s, GSTexture* new_texture, float new_scale, const GSVector2i& new_unscaled_size,

@@ -61,7 +61,9 @@ bool GLShaderCache::CacheIndexKey::operator!=(const CacheIndexKey& key) const
 
 bool GLShaderCache::Open()
 {
-	m_program_binary_supported = GLAD_GL_ARB_get_program_binary;
+	// glGetProgramBinary is core in GLES 3.0; the ARB extension flag is never set
+	// on a GLES context, which silently disabled the on-disk cache there.
+	m_program_binary_supported = GLAD_GL_ARB_get_program_binary || GLAD_GL_ES_VERSION_3_0;
 	if (m_program_binary_supported)
 	{
 		// check that there's at least one format and the extension isn't being "faked"
@@ -272,18 +274,7 @@ std::optional<GLProgram> GLShaderCache::GetProgram(
 	const std::string_view vertex_shader, const std::string_view fragment_shader, const PreLinkCallback& callback)
 {
 	if (!m_program_binary_supported || !m_blob_file)
-	{
-#ifdef PCSX2_DEVBUILD
-		Common::Timer timer;
-#endif
-
-		std::optional<GLProgram> res = CompileProgram(vertex_shader, fragment_shader, callback, false);
-
-#ifdef PCSX2_DEVBUILD
-		Console.WriteLn("Time to compile shader without caching: %.2fms", timer.GetTimeMilliseconds());
-#endif
-		return res;
-	}
+		return CompileProgram(vertex_shader, fragment_shader, callback, false);
 
 	const auto key = GetCacheKey(vertex_shader, fragment_shader);
 	auto iter = m_index.find(key);

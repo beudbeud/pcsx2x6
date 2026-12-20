@@ -31,11 +31,31 @@ in vec4 PSin_c;
 
 layout(binding = 0) uniform sampler2D TextureSampler;
 
+// GLES requires all macros used in #if expressions to be defined.
+// Provide zero defaults for macros that may not be set by the caller.
+#ifndef HAS_INTEGER_OUTPUT
+#define HAS_INTEGER_OUTPUT 0
+#endif
+#ifndef HAS_DEPTH_OUTPUT
+#define HAS_DEPTH_OUTPUT 0
+#endif
+#ifndef HAS_FLOAT32_OUTPUT
+#define HAS_FLOAT32_OUTPUT 0
+#endif
+#ifndef HAS_STENCIL_OUTPUT
+#define HAS_STENCIL_OUTPUT 0
+#endif
+#ifndef HAS_FLOAT32_INPUT
+#define HAS_FLOAT32_INPUT 0
+#endif
+#ifndef HAS_BILN
+#define HAS_BILN 0
+#endif
+
 #if HAS_INTEGER_OUTPUT
 	layout(location = 0) out uint o_col0;
 	#define OUTPUT o_col0
 #elif HAS_DEPTH_OUTPUT
-	out float gl_FragDepth;
 	#define OUTPUT gl_FragDepth
 #elif HAS_FLOAT32_OUTPUT
 	layout(location = 0) out float o_col0;
@@ -139,6 +159,11 @@ float depth32_to_depth24(float d)
 	return uint_to_depth24(depth_to_uint(d));
 }
 
+vec4 primid_to_rgba8(float p)
+{
+	return uint_to_rgba8(floatBitsToUint(p));
+}
+
 #ifdef ps_copy
 void ps_copy()
 {
@@ -166,7 +191,7 @@ void ps_downsample_copy()
 	for (int yoff = 0; yoff < DownsampleFactor; yoff++)
 	{
 		for (int xoff = 0; xoff < DownsampleFactor; xoff++)
-			result += texelFetch(TextureSampler, coord + ivec2(xoff * StepMultiplier, yoff * StepMultiplier), 0);
+			result += texelFetch(TextureSampler, coord + ivec2(int(float(xoff) * StepMultiplier), int(float(yoff) * StepMultiplier)), 0);
 	}
 	o_col0 = result / Weight;
 }
@@ -212,6 +237,13 @@ void ps_convert_depth32_depth24()
 }
 #endif
 
+#ifdef ps_convert_primid_rgba8
+void ps_convert_primid_rgba8()
+{
+	OUTPUT = primid_to_rgba8(sample_c());
+}
+#endif
+
 #define SAMPLE_RGBA_DEPTH_BILN(CONVERT_FN) \
 	ivec2 dims = textureSize(TextureSampler, 0); \
 	vec2 top_left_f = PSin_t * vec2(dims) - 0.5f; \
@@ -222,7 +254,7 @@ void ps_convert_depth32_depth24()
 	float depthTR = CONVERT_FN(texelFetch(TextureSampler, coords.zy, 0)); \
 	float depthBL = CONVERT_FN(texelFetch(TextureSampler, coords.xw, 0)); \
 	float depthBR = CONVERT_FN(texelFetch(TextureSampler, coords.zw, 0)); \
-	OUTPUT = mix(mix(depthTL, depthTR, mix_vals.x), mix(depthBL, depthBR, mix_vals.x), mix_vals.y);
+	OUTPUT = floor(mix(mix(depthTL, depthTR, mix_vals.x), mix(depthBL, depthBR, mix_vals.x), mix_vals.y) * exp2(32.0f)) * exp2(-32.0f);
 
 #ifdef ps_convert_rgba8_depth32
 void ps_convert_rgba8_depth32()
@@ -611,27 +643,51 @@ void ps_yuv()
 }
 #endif
 
+#ifdef ps_channel_grade
+// OI_RidgeRacerV: each channel through the 256-entry palette, the three results modulated by their row
+// ((T * C) >> 7, saturated) and added with saturation, as the game's three page compositions do. Alpha kept.
+layout(binding = 1) uniform sampler2D GradeLut;
+uniform ivec4 GradeRow0;
+uniform ivec4 GradeRow1;
+uniform ivec4 GradeRow2;
+
+ivec3 grade_lut(int i)
+{
+	return ivec3(texelFetch(GradeLut, ivec2(i, 0), 0).rgb * 255.0f + 0.5f);
+}
+
+void main()
+{
+	vec4 src = texelFetch(TextureSampler, ivec2(gl_FragCoord.xy), 0);
+	ivec3 c = ivec3(src.rgb * 255.0f + 0.5f);
+	ivec3 o = min((grade_lut(c.r) * GradeRow0.xyz) >> 7, ivec3(255));
+	o = min(o + min((grade_lut(c.g) * GradeRow1.xyz) >> 7, ivec3(255)), ivec3(255));
+	o = min(o + min((grade_lut(c.b) * GradeRow2.xyz) >> 7, ivec3(255)), ivec3(255));
+	o_col0 = vec4(vec3(o) / 255.0f, src.a);
+}
+#endif
+
 #if defined(ps_primid_image_init_0) || defined(ps_primid_image_init_1) || defined(ps_primid_image_init_2) || defined(ps_primid_image_init_3)
 
 void main()
 {
-	o_col0 = vec4(0x7FFFFFFF);
+	o_col0 = vec4(PRIMID_MAX);
 
 	#ifdef ps_primid_image_init_0
 		if((127.5f / 255.0f) < sample_c().a) // < 0x80 pass (== 0x80 should not pass)
-			o_col0 = vec4(-1);
+			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_1
 		if(sample_c().a < (127.5f / 255.0f)) // >= 0x80 pass
-			o_col0 = vec4(-1);
+			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_2
 		if((254.5f / 255.0f) < sample_c().a) // < 0x80 pass (== 0x80 should not pass)
-			o_col0 = vec4(-1);
+			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_3
 		if(sample_c().a < (254.5f / 255.0f)) // >= 0x80 pass
-			o_col0 = vec4(-1);
+			o_col0 = vec4(PRIMID_MIN);
 	#endif
 }
 #endif

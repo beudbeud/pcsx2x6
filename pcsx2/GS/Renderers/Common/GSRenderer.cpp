@@ -15,6 +15,7 @@
 #include "pcsx2/Config.h"
 #include "VMManager.h"
 
+#include "common/Console.h"
 #include "common/FileSystem.h"
 #include "common/Image.h"
 #include "common/Path.h"
@@ -40,6 +41,214 @@ static constexpr std::array<PresentShader, 8> s_tv_shader_indices = {
 
 static std::deque<std::thread> s_screenshot_threads;
 static std::mutex s_screenshot_threads_mutex;
+
+// Framebuffer readback (for libretro / headless frontends)
+static GSFramebufferReadbackCallback s_fb_readback_cb = nullptr;
+static std::atomic<u64> s_fb_readback_size{0}; // (width << 32) | height
+static GSTexture* s_fb_readback_rt = nullptr;
+static std::unique_ptr<GSDownloadTexture> s_fb_readback_dl[2];
+static bool s_fb_readback_pending[2] = {};
+static u32 s_fb_readback_slot = 0;
+static std::atomic_bool s_fb_dmabuf_export{false};
+static GSFramebufferDMABUFCallback s_fb_dmabuf_cb = nullptr;
+static GSTexture* s_fb_dmabuf_last_rt = nullptr; // re-export only when the RT changes (resize)
+static std::atomic_bool s_fb_shared_tex_export{false};
+static GSFramebufferSharedTextureCallback s_fb_shared_tex_cb = nullptr;
+// Triple-buffered so the GS can publish frames ahead while the frontend still samples an older
+// one (the libretro core free-runs emulation and presents the latest texture at vsync rate).
+static constexpr u32 FB_SHARED_RT_COUNT = 3;
+static GSTexture* s_fb_shared_rt[FB_SHARED_RT_COUNT] = {};
+static u32 s_fb_shared_slot = 0;
+
+void GSSetFramebufferReadback(GSFramebufferReadbackCallback callback, u32 width, u32 height)
+{
+	s_fb_readback_cb = callback;
+	s_fb_readback_size.store((static_cast<u64>(width) << 32) | height, std::memory_order_release);
+}
+
+void GSSetFramebufferDMABUFExport(bool enable)
+{
+	s_fb_dmabuf_export.store(enable, std::memory_order_release);
+}
+
+void GSSetFramebufferDMABUFCallback(GSFramebufferDMABUFCallback cb)
+{
+	s_fb_dmabuf_cb = cb;
+}
+
+void GSForceDMABUFReexport()
+{
+	s_fb_dmabuf_last_rt = nullptr;
+}
+
+void GSSetFramebufferSharedTextureExport(bool enable)
+{
+	s_fb_shared_tex_export.store(enable, std::memory_order_release);
+}
+
+void GSSetFramebufferSharedTextureCallback(GSFramebufferSharedTextureCallback cb)
+{
+	s_fb_shared_tex_cb = cb;
+}
+
+void GSReleaseFramebufferReadbackResources()
+{
+	for (u32 i = 0; i < 2; i++)
+	{
+		s_fb_readback_dl[i].reset();
+		s_fb_readback_pending[i] = false;
+	}
+	if (s_fb_readback_rt)
+	{
+		g_gs_device->Recycle(s_fb_readback_rt);
+		s_fb_readback_rt = nullptr;
+	}
+	for (u32 i = 0; i < FB_SHARED_RT_COUNT; i++)
+	{
+		if (s_fb_shared_rt[i])
+		{
+			g_gs_device->Recycle(s_fb_shared_rt[i]);
+			s_fb_shared_rt[i] = nullptr;
+		}
+	}
+	s_fb_dmabuf_last_rt = nullptr; // force a re-export of the new RT
+}
+
+static void PerformFramebufferReadback(GSTexture* current, const GSVector4& src_uv)
+{
+	const u64 packed_size = s_fb_readback_size.load(std::memory_order_acquire);
+	const u32 width = static_cast<u32>(packed_size >> 32);
+	const u32 height = static_cast<u32>(packed_size & 0xFFFFFFFFu);
+	if (width == 0 || height == 0)
+		return;
+
+	// Zero-copy shared-texture present (desktop X11/GLX): render into a double-buffered RT and
+	// hand its GL texture id to the frontend (whose context shares our object namespace). Double
+	// buffering lets the GS render the next frame while the frontend still blits this one, so the
+	// libretro core can pipeline emulation with the vsync present. Handled before the readback RT
+	// so its resources aren't created in this mode.
+	if (s_fb_shared_tex_export.load(std::memory_order_acquire) && s_fb_shared_tex_cb)
+	{
+		GSTexture*& rt = s_fb_shared_rt[s_fb_shared_slot];
+		if (rt && (static_cast<u32>(rt->GetWidth()) != width || static_cast<u32>(rt->GetHeight()) != height))
+			GSReleaseFramebufferReadbackResources();
+		if (!rt)
+		{
+			rt = g_gs_device->CreateRenderTarget(width, height, GSTexture::Format::Color, false);
+			if (!rt)
+				return;
+		}
+
+		// StretchRect covers the whole RT opaquely (convert shader, no blend), so no clear needed.
+		const GSVector4 dst_rect(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+		g_gs_device->StretchRect(current, src_uv, rt, dst_rect, ShaderConvert::TRANSPARENCY_FILTER,
+			BilnIf(GSConfig.LinearPresent != GSPostBilinearMode::Off));
+
+		const u32 gl_id = g_gs_device->GetFrameTextureGLID(rt);
+		if (gl_id != 0)
+		{
+			// GPU fence (not glFinish): the frontend glWaitSyncs on it before sampling, ordering
+			// the read against this render on the GPU without stalling our CPU thread — keeps the
+			// pipeline alive on GPU-bound scenes. The frontend owns/deletes the sync object.
+			void* fence = g_gs_device->CreateFrameFenceShared();
+			s_fb_shared_tex_cb(gl_id, width, height, fence);
+			s_fb_shared_slot = (s_fb_shared_slot + 1) % FB_SHARED_RT_COUNT; // next frame -> next buffer
+			return;
+		}
+		Console.Warning("shared-texture export unsupported on this backend; falling back to readback.");
+		s_fb_shared_tex_export.store(false, std::memory_order_release);
+		return;
+	}
+
+	if (s_fb_readback_rt &&
+		(static_cast<u32>(s_fb_readback_rt->GetWidth()) != width || static_cast<u32>(s_fb_readback_rt->GetHeight()) != height))
+	{
+		GSReleaseFramebufferReadbackResources();
+	}
+	if (!s_fb_readback_rt)
+	{
+		s_fb_readback_rt = g_gs_device->CreateRenderTarget(width, height, GSTexture::Format::Color, false);
+		if (!s_fb_readback_rt)
+			return;
+	}
+
+	// Zero-copy HW render (D2): in dmabuf mode the frontend imports the RT directly, so there
+	// is no GPU->CPU readback at all — skip the staging download textures.
+	const bool dmabuf_mode = s_fb_dmabuf_export.load(std::memory_order_acquire) && s_fb_dmabuf_cb;
+	if (!dmabuf_mode && !s_fb_readback_dl[0])
+	{
+		for (u32 i = 0; i < 2; i++)
+		{
+			s_fb_readback_dl[i] = g_gs_device->CreateDownloadTexture(width, height, GSTexture::Format::Color);
+			if (!s_fb_readback_dl[i])
+			{
+				GSReleaseFramebufferReadbackResources();
+				return;
+			}
+		}
+	}
+
+	// Stretch full source into full render target; RetroArch handles aspect ratio. StretchRect
+	// covers the whole RT opaquely (convert shader, no blend), so no clear is needed.
+	const GSVector4 dst_rect(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+	g_gs_device->StretchRect(current, src_uv, s_fb_readback_rt, dst_rect, ShaderConvert::TRANSPARENCY_FILTER,
+		BilnIf(GSConfig.LinearPresent != GSPostBilinearMode::Off));
+
+	if (dmabuf_mode)
+	{
+		// Blit the composited RT into a LINEAR dmabuf and hand its fd to the libretro frontend,
+		// which imports + blits it into its HW framebuffer (no readback, swizzle or re-upload).
+		// The blit happens every frame; the fd is re-exported only when the buffer is (re)created
+		// (first frame / resize) or forced after a frontend context reset (last_rt cleared).
+		const bool force = (s_fb_readback_rt != s_fb_dmabuf_last_rt);
+		u32 slot = 0;
+		int fd = -1, fence_fd = -1;
+		u32 stride = 0, offset = 0, fourcc = 0;
+		u64 modifier = 0;
+		if (g_gs_device->ExportFrameDMABUF(s_fb_readback_rt, force, &slot, &fd, &stride, &offset, &fourcc,
+				&modifier, &fence_fd))
+		{
+			if (fd >= 0)
+			{
+				Console.WriteLnFmt("dmabuf (linear) export OK: slot={} {}x{} fd={} stride={} offset={} fourcc=0x{:08x} modifier=0x{:x}",
+					slot, width, height, fd, stride, offset, fourcc, modifier);
+			}
+			// Every frame: which ring slot to sample + a native fence ordering the frontend's GPU
+			// read after our blit (fence_fd -1 = the device already glFinish'd — old behavior).
+			s_fb_dmabuf_cb(slot, fd, width, height, stride, offset, fourcc, modifier, fence_fd);
+			s_fb_dmabuf_last_rt = s_fb_readback_rt;
+			return;
+		}
+
+		// dmabuf export is unsupported on this backend (e.g. Vulkan, or an OpenGL driver
+		// without EGL dmabuf): disable it for good and fall back to the GPU->CPU readback
+		// present, so the frontend still gets a picture instead of a black screen. This one
+		// frame is skipped; the next call sees dmabuf_mode=false and creates the download
+		// textures + runs the readback path.
+		Console.Warning("dmabuf export unsupported on this backend; falling back to readback present.");
+		s_fb_dmabuf_export.store(false, std::memory_order_release);
+		return;
+	}
+
+	const GSVector4i rc(0, 0, static_cast<s32>(width), static_cast<s32>(height));
+	const u32 idx = s_fb_readback_slot;
+	s_fb_readback_dl[idx]->CopyFromTexture(rc, s_fb_readback_rt, rc, 0);
+	s_fb_readback_pending[idx] = true;
+
+	const u32 prev = idx ^ 1;
+	if (s_fb_readback_pending[prev])
+	{
+		s_fb_readback_dl[prev]->Flush();
+		if (s_fb_readback_dl[prev]->Map(rc))
+		{
+			s_fb_readback_cb(reinterpret_cast<const u32*>(s_fb_readback_dl[prev]->GetMapPointer()),
+				s_fb_readback_dl[prev]->GetMapPitch() / sizeof(u32), width, height);
+			s_fb_readback_dl[prev]->Unmap();
+		}
+		s_fb_readback_pending[prev] = false;
+	}
+	s_fb_readback_slot = prev;
+}
 
 std::unique_ptr<GSRenderer> g_gs_renderer;
 
@@ -92,12 +301,6 @@ bool GSRenderer::Merge(int field)
 	int y_offset[3] = { 0, 0, 0 };
 	const bool feedback_merge = m_regs->EXTWRITE.WRITE == 1;
 
-	if (!PCRTCDisplays.PCRTCDisplays[0].enabled && !PCRTCDisplays.PCRTCDisplays[1].enabled)
-	{
-		m_real_size = GSVector2i(0, 0);
-		return false;
-	}
-
 	// Need to do this here, if the user has Anti-Blur enabled, these offsets can get wiped out/changed.
 	const bool game_deinterlacing = (PCRTCDisplays.PCRTCDisplays[0].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[0].framebufferOffsets.y) !=
 	                                (PCRTCDisplays.PCRTCDisplays[1].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[1].framebufferOffsets.y);
@@ -141,8 +344,6 @@ bool GSRenderer::Merge(int field)
 
 	if (!tex[0] && !tex[1])
 	{
-		m_real_size = GSVector2i(0, 0);
-
 		// Clear out the MAD buffer as some remnants of the previously shown frame came be left over, causing a flash for one frame.
 		if (GSConfig.InterlaceMode == GSInterlaceMode::Automatic || GSConfig.InterlaceMode >= GSInterlaceMode::AdaptiveTFF)
 		{
@@ -154,13 +355,19 @@ bool GSRenderer::Merge(int field)
 				mad_tex = nullptr;
 			}
 		}
-		return false;
+
+		// Both circuits off still outputs BGCOLOR on real hardware.
+		if (PCRTCDisplays.PCRTCDisplays[0].enabled || PCRTCDisplays.PCRTCDisplays[1].enabled)
+		{
+			m_real_size = GSVector2i(0, 0);
+			return false;
+		}
 	}
 
 	s_n++;
 
-	GSVector4 src_gs_read[2];
-	GSVector4 dst[3];
+	GSVector4 src_gs_read[2] = {};
+	GSVector4 dst[3] = {};
 
 	// Use offset for bob deinterlacing always, extra offset added later for FFMD mode.
 	const bool scanmask_frame = m_scanmask_used && abs(PCRTCDisplays.PCRTCDisplays[0].displayRect.y - PCRTCDisplays.PCRTCDisplays[1].displayRect.y) != 1;
@@ -231,7 +438,7 @@ bool GSRenderer::Merge(int field)
 
 	m_real_size = GSVector2i(fs.x, fs.y);
 
-	if ((tex[0] == tex[1]) && (src_gs_read[0] == src_gs_read[1]).alltrue() && (dst[0] == dst[1]).alltrue() &&
+	if ((tex[0] || tex[1]) && (tex[0] == tex[1]) && (src_gs_read[0] == src_gs_read[1]).alltrue() && (dst[0] == dst[1]).alltrue() &&
 		(PCRTCDisplays.PCRTCDisplays[0].displayRect == PCRTCDisplays.PCRTCDisplays[1].displayRect).alltrue() &&
 		(PCRTCDisplays.PCRTCDisplays[0].framebufferRect == PCRTCDisplays.PCRTCDisplays[1].framebufferRect).alltrue() &&
 		!feedback_merge && !m_regs->PMODE.SLBG)
@@ -243,7 +450,7 @@ bool GSRenderer::Merge(int field)
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
 	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
 
-	if (isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
+	if ((tex[0] || tex[1]) && isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
 	{
 		const float offset = is_bob ? (tex[1] ? tex_scale[1] : tex_scale[0]) : 0.0f;
 
@@ -582,6 +789,25 @@ void GSRenderer::EndPresentFrame()
 	ImGuiManager::NewFrame();
 }
 
+void GSRenderer::SubmitVsync(u32 field, bool registers_written)
+{
+	GSBackQueue::VsyncRecord rec;
+	rec.field = field;
+	rec.registers_written = registers_written;
+	rec.idle_frame = IsIdleFrame(); // front-computable: compares serials against the last frame's
+
+	// VSYNC is never queued: present runs on the MTGS thread behind a drain, so
+	// the back thread stays off the GSDevice on present paths entirely (which
+	// is also what keeps SW + GL-present devices legal in queued modes).
+	DrainBackQueue();
+	ExecVsyncRecord(rec);
+}
+
+void GSRenderer::ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec)
+{
+	VSync(rec.field, rec.registers_written, rec.idle_frame);
+}
+
 void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
@@ -708,6 +934,15 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			if (GSConfig.OsdShowGPU || GSDumpReplayer::IsReplayingDump())
 				PerformanceMetrics::OnGPUPresent(g_gs_device->GetAndResetAccumulatedGPUTime());
 		}
+		else if (GSConfig.OsdShowGPU)
+		{
+			// Headless present (libretro): the frame still rendered, drain the GPU
+			// time into the metrics or GetGPUUsage() reads a bogus zero.
+			PerformanceMetrics::OnGPUPresent(g_gs_device->GetAndResetAccumulatedGPUTime());
+		}
+
+		if (s_fb_readback_cb && current && !blank_frame)
+			PerformFramebufferReadback(current, src_uv);
 
 		PerformanceMetrics::Update(registers_written, fb_sprite_frame, false);
 	}
@@ -1025,6 +1260,9 @@ void GSSetDisplayAlignment(GSDisplayAlignment alignment)
 
 bool GSRenderer::BeginCapture(std::string filename, const GSVector2i& size)
 {
+	// GV7-2: capture start/stop can run mid-frame on the MTGS thread; teardown
+	// frees download textures on the device the back thread may be drawing on.
+	DrainBackQueue();
 	const GSVector2i capture_resolution = (size.x != 0 && size.y != 0) ?
 											  size :
 											  (GSConfig.VideoCaptureAutoResolution ?
@@ -1038,6 +1276,7 @@ bool GSRenderer::BeginCapture(std::string filename, const GSVector2i& size)
 
 void GSRenderer::EndCapture()
 {
+	DrainBackQueue(); // see BeginCapture
 	GSCapture::EndCapture();
 }
 
@@ -1054,6 +1293,11 @@ bool GSRenderer::IsIdleFrame() const
 bool GSRenderer::SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,
 	u32* width, u32* height, std::vector<u32>* pixels)
 {
+	// GV7-2: mid-frame screenshot issues device calls (CreateRenderTarget /
+	// StretchRect) on the MTGS thread; the back thread may be mid-draw on the
+	// same device. The vsync-path callers are already post-drain (no-op there).
+	DrainBackQueue();
+
 	GSTexture* const current = g_gs_device->GetCurrent();
 	if (!current)
 	{

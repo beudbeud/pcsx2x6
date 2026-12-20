@@ -108,6 +108,9 @@ in SHADER
 
 	float inv_cov; // We use the inverse to make it simpler to interpolate.
 	flat uint interior; // 1 for triangle interior; 0 for edge;
+#ifdef GLES_NO_CLIP_CONTROL
+	highp float precise_z; // full-precision window depth; clip-space float32 quantizes Z16/Z24 near the -1 clip bound
+#endif
 } PSin;
 
 #define TARGET_0_QUALIFIER out
@@ -165,7 +168,7 @@ layout(binding = 3) uniform sampler2D img_prim_min;
 layout(binding = 4) uniform sampler2D DepthSampler;
 #endif
 
-#if ZWRITE && PS_HAS_CONSERVATIVE_DEPTH && !SW_DEPTH
+#if ZWRITE && PS_HAS_CONSERVATIVE_DEPTH && !SW_DEPTH && !defined(GLES_NO_CLIP_CONTROL)
 layout(depth_less) out float gl_FragDepth;
 #endif
 
@@ -213,22 +216,27 @@ float manual_lod(float uv_w)
 vec4 sample_c_af(vec2 uv, float uv_w)
 {
 	// HW sampler will reject bad UVs, match that here.
-	uv = (any(isnan(uv)) || any(isinf(uv))) ? vec2(0, 0) : uv;
+	uv = (any(isnan(uv)) || any(isinf(uv))) ? vec2(0.0f, 0.0f) : uv;
 
 	// Large floating point values risk NaN/Inf values.
 	// Above this value floats lose decimal precision, so seems a resonable limit for UVs.
 	uv = clamp(uv, -8388608.0f, 8388608.0f);
 
 	// Below taken from https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#7.18.11%20LOD%20Calculations
+	// And https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_filter_anisotropic.txt
 	// With guidance from https://pema.dev/2025/05/09/mipmaps-too-much-detail/ 
 	vec2 sz = textureSize(TextureSampler, 0);
 	vec2 dX = dFdx(uv) * sz;
 	vec2 dY = dFdy(uv) * sz;
 
+	float length_x = length(dX);
+	float length_y = length(dY);
+
 	// Calculate Ellipse Transform
-	bool d_zero = length(dX) == 0 || length(dY) == 0;
-	bool d_par = (dX.x * dY.y - dY.x * dX.y) == 0;
-	bool d_per = dot(dX, dY) == 0;
+	bool d_zero = length_x < 0.001f || length_y < 0.001f;
+	float f = (dX.x * dY.y - dX.y * dY.x);
+	bool d_par = f < 0.001f;
+	bool d_per = dot(dX, dY) < 0.001f;
 	bool d_inf_nan = any(isinf(dX)) || any(isinf(dY)) || any(isnan(dX)) || any(isnan(dY));
 
 	if (!(d_zero || d_par || d_per || d_inf_nan))
@@ -236,38 +244,46 @@ vec4 sample_c_af(vec2 uv, float uv_w)
 		float A = dX.y * dX.y + dY.y * dY.y;
 		float B = -2 * (dX.x * dX.y + dY.x * dY.y);
 		float C = dX.x * dX.x + dY.x * dY.x;
-		float f = (dX.x * dY.y - dY.x * dX.y);
 		float F = f * f;
 
 		float p = A - C;
 		float q = A + C;
 		float t = sqrt(p * p + B * B);
 
+		float signB = sign(B);
+		float denom_plus  = t * (q + t);
+		float denom_minus = t * (q - t);
+
+		float sqrtA = sqrt(F * (t + p));
+		float sqrtB = sqrt(F * (t - p));
+
+		float inv_sqrt_denom_plus  = inversesqrt(denom_plus);
+		float inv_sqrt_denom_minus = inversesqrt(denom_minus);
+
 		vec2 new_dX = vec2(
-			sqrt(F * (t + p) / (t * (q + t))),
-			sqrt(F * (t - p) / (t * (q + t))) * sign(B)
+			sqrtA * inv_sqrt_denom_plus,
+			sqrtB * inv_sqrt_denom_plus * signB
 		);
-		
+
 		vec2 new_dY = vec2(
-			sqrt(F * (t - p) / (t * (q - t))) * -sign(B),
-			sqrt(F * (t + p) / (t * (q - t)))
+			sqrtB * inv_sqrt_denom_minus * -signB,
+			sqrtA * inv_sqrt_denom_minus
 		);
-		
+
 		d_inf_nan = any(isinf(new_dX)) || any(isinf(new_dY)) || any(isnan(new_dX)) || any(isnan(new_dY));
 		if (!d_inf_nan)
 		{
 			dX = new_dX;
 			dY = new_dY;
+			length_x = length(dX);
+			length_y = length(dY);
 		}
 	}
 
 	// Compute AF values
-	float squared_length_x = dX.x * dX.x + dX.y * dX.y;
-	float squared_length_y = dY.x * dY.x + dY.y * dY.y;
-	float determinant = abs(dX.x * dY.y - dX.y * dY.x);
-	bool is_major_x = squared_length_x > squared_length_y;
-	float squared_length_major = is_major_x ? squared_length_x : squared_length_y;
-	float length_major = sqrt(squared_length_major);
+	bool is_major_x = length_x > length_y;
+	float length_major = is_major_x ? length_x : length_y;
+	float length_minor = is_major_x ? length_y : length_x;
 
 	float aniso_ratio;
 	float length_lod;
@@ -279,57 +295,42 @@ vec4 sample_c_af(vec2 uv, float uv_w)
 		// Perform isotropic filtering instead.
 		aniso_ratio = 1.0f;
 		length_lod = length_major;
-		aniso_line = vec2(0, 0);
+		aniso_line = vec2(0.0f, 0.0f);
 	}
 	else
 	{
-		float norm_major = 1.0f / length_major;
-	
-		vec2 aniso_line_dir = vec2(
-			(is_major_x ? dX.x : dY.x) * norm_major,
-			(is_major_x ? dX.y : dY.y) * norm_major
-		);
-	
-		aniso_ratio = squared_length_major / determinant;
+		vec2 aniso_line_dir = is_major_x ? dX : dY;
 
-		// Calculate the minor length of the ellipse for Lod, while also clamping the ratio of anisotropy.
-		if (aniso_ratio > PS_ANISOTROPIC_FILTERING)
-		{
-			// ratio is clamped - Lod is based on ratio (preserves area)
-			aniso_ratio = PS_ANISOTROPIC_FILTERING;
-			length_lod = length_major / PS_ANISOTROPIC_FILTERING;
-		}
-		else
-		{
-			// ratio not clamped - Lod is based on area
-			length_lod = determinant / length_major;
-		}
+		aniso_ratio = min(length_major / length_minor, PS_ANISOTROPIC_FILTERING);
+		length_lod = length_major / aniso_ratio;
 
 		// clamp to top Lod
 		if (length_lod < 1.0f)
 			aniso_ratio = max(1.0f, aniso_ratio * length_lod);
 
 		aniso_ratio = round(aniso_ratio);
-		aniso_line = aniso_line_dir * 0.5f * length_major * (1.0f / sz);
+
+		aniso_line = aniso_line_dir * 0.5f * (1.0f / sz);
 	}
-	
+
 #if PS_AUTOMATIC_LOD == 1
 	float lod = log2(length_lod);
 #elif PS_MANUAL_LOD == 1
 	float lod = manual_lod(uv_w);
 #else
-	float lod = 0; // No Lod
+	float lod = 0.0f; // No Lod
 #endif
-	
+
 	vec4 colour;
 	if (aniso_ratio == 1.0f)
 		colour = textureLod(TextureSampler, uv, lod);
 	else
 	{
-		vec4 num = vec4(0, 0, 0, 0);
+		vec4 num = vec4(0.0f, 0.0f, 0.0f, 0.0f);
+		vec2 segment = (2.0f * aniso_line) / aniso_ratio;
 		for (int i = 0; i < aniso_ratio; i++)
-		{		
-			vec2 d = -aniso_line + (0.5f + i) * (2.0f * aniso_line) / aniso_ratio;	
+		{
+			vec2 d = -aniso_line + (0.5f + i) * segment;	
 			vec2 uv_sample = uv + d;
 			vec4 sample_colour = textureLod(TextureSampler, uv_sample, lod);
 			num += sample_colour;
@@ -1021,38 +1022,40 @@ float As = As_rgba.a;
 
 #if SW_BLEND_NEEDS_RT
 	vec4 RT = sample_from_rt();
+	#if PS_COLCLIP_HW
+		float color_multi = 65535.0f;
+	#else
+		float color_multi = 255.0f;
+	#endif
+	#if PS_RTA_CORRECTION
+		float alpha_multi = 128.0f;
+	#else
+		float alpha_multi = 255.0f;
+	#endif
+	RT.rgb = trunc(RT.rgb * color_multi + 0.1f);
+	RT.a = trunc(RT.a * alpha_multi + 0.1f);
 #else
 	// Not used, but we define it to make the selection below simpler.
 	vec4 RT = vec4(0.0f);
 #endif
 
-	#if PS_RTA_CORRECTION
-		float Ad = trunc(RT.a * 128.0f + 0.1f) / 128.0f;
+#if PS_SHUFFLE && SW_BLEND_NEEDS_RT
+	uvec4 denorm_rt = uvec4(RT);
+	#if (PS_PROCESS_BA & SHUFFLE_WRITE)
+		RT.r = float((denorm_rt.b << 3) & 0xF8u);
+		RT.g = float(((denorm_rt.b >> 2) & 0x38u) | ((denorm_rt.a << 6) & 0xC0u));
+		RT.b = float((denorm_rt.a << 1) & 0xF8u);
+		RT.a = float(denorm_rt.a & 0x80u);
 	#else
-		float Ad = trunc(RT.a * 255.0f + 0.1f) / 128.0f;
+		RT.r = float((denorm_rt.r << 3) & 0xF8u);
+		RT.g = float(((denorm_rt.r >> 2) & 0x38u) | ((denorm_rt.g << 6) & 0xC0u));
+		RT.b = float((denorm_rt.g << 1) & 0xF8u);
+		RT.a = float(denorm_rt.g & 0x80u);
 	#endif
+#endif
 
-	#if PS_SHUFFLE && SW_BLEND_NEEDS_RT
-		uvec4 denorm_rt = uvec4(RT);
-		#if (PS_PROCESS_BA & SHUFFLE_WRITE)
-			RT.r = float((denorm_rt.b << 3) & 0xF8u);
-			RT.g = float(((denorm_rt.b >> 2) & 0x38u) | ((denorm_rt.a << 6) & 0xC0u));
-			RT.b = float((denorm_rt.a << 1) & 0xF8u);
-			RT.a = float(denorm_rt.a & 0x80u);
-		#else
-			RT.r = float((denorm_rt.r << 3) & 0xF8u);
-			RT.g = float(((denorm_rt.r >> 2) & 0x38u) | ((denorm_rt.g << 6) & 0xC0u));
-			RT.b = float((denorm_rt.g << 1) & 0xF8u);
-			RT.a = float(denorm_rt.g & 0x80u);
-		#endif
-	#endif
-
-	// Let the compiler do its jobs !
-	#if PS_COLCLIP_HW == 1
-		vec3 Cd = trunc(RT.rgb * 65535.0f);
-	#else
-		vec3 Cd = trunc(RT.rgb * 255.0f + 0.1f);
-	#endif
+	float Ad = RT.a / 128.0f;
+	vec3 Cd = RT.rgb;
 	vec3 Cs = Color.rgb;
 
 #if PS_BLEND_A == 0
@@ -1185,7 +1188,14 @@ float As = As_rgba.a;
 
 void ps_main()
 {
+#ifdef GLES_NO_CLIP_CONTROL
+	// No EXT_clip_control: gl_FragCoord.z is quantized (clip-space z was remapped near
+	// the -1 bound). Use the full-precision window depth carried from the VS so the
+	// depth test and the gl_FragDepth write below keep all Z16/Z24 levels.
+	float input_z = PSin.precise_z;
+#else
 	float input_z = gl_FragCoord.z;
+#endif
 
 	// Must floor before depth testing.
 #if PS_ZFLOOR
@@ -1293,12 +1303,12 @@ void ps_main()
 #if PS_DATE == 1
 	// DATM == 0
 	// Pixel with alpha equal to 1 will failed (128-255)
-	o_col0 = (C.a > 127.5f) ? vec4(gl_PrimitiveID) : vec4(0x7FFFFFFF);
+	o_col0 = (C.a > 127.5f) ? vec4(float(gl_PrimitiveID)) : vec4(float(0x7FFFFFFF));
 	return;
 #elif PS_DATE == 2
 	// DATM == 1
 	// Pixel with alpha equal to 0 will failed (0-127)
-	o_col0 = (C.a < 127.5f) ? vec4(gl_PrimitiveID) : vec4(0x7FFFFFFF);
+	o_col0 = (C.a < 127.5f) ? vec4(float(gl_PrimitiveID)) : vec4(float(0x7FFFFFFF));
 	return;
 #endif
 
@@ -1358,7 +1368,11 @@ void ps_main()
 #endif
 
 #if !PS_NO_COLOR
-	#if PS_RTA_CORRECTION
+	#if PS_BLEND_FACTOR_IN_ALPHA
+		// No dual-source blend unit here. Nothing is keeping this pass's alpha, so hand the
+		// blend factor to fixed-function SRC_ALPHA through it instead of a second output.
+		C.a = alpha_blend.a;
+	#elif PS_RTA_CORRECTION
 		C.a = C.a / 128.0f;
 	#else
 		C.a = C.a / 255.0f;
@@ -1414,6 +1428,11 @@ void ps_main()
 		o_col1 = input_z;
 	#endif
 	// Standard depth write.
+	gl_FragDepth = input_z;
+#elif defined(GLES_NO_CLIP_CONTROL)
+	// No clip_control: always output the precise depth so the buffer stores full
+	// Z16/Z24 resolution instead of the quantized fixed-function gl_FragCoord.z.
+	// (Disables early-Z on V3D — the cost of bypassing the clip-space quantization.)
 	gl_FragDepth = input_z;
 #endif
 }

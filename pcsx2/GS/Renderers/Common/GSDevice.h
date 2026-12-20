@@ -369,6 +369,13 @@ public:
 		return ShaderEntryPoint(Shader());
 	}
 
+	constexpr ShaderConvertSelector SetShader(ShaderConvert shader = ShaderConvert::COPY)
+	{
+		ShaderConvertSelector tmp = *this;
+		tmp.fields.shader = static_cast<u32>(shader);
+		return tmp;
+	}
+
 	constexpr ShaderConvertSelector SetMask(u8 mask = 0xf) const
 	{
 		ShaderConvertSelector tmp = *this;
@@ -440,7 +447,7 @@ public:
 };
 
 static inline ShaderConvertSelector GetConvertShader(GSTexture::Format src, GSTexture::Format dst,
-	u32 src_bpp = 32, u32 dst_bpp = 32, u8 mask = 0xf)
+	u32 src_bpp = 32, u32 dst_bpp = 32, u8 mask = 0xf, Filter linear = Nearest)
 {
 	ShaderConvert shader = static_cast<ShaderConvert>(-1);
 	switch (src)
@@ -449,7 +456,7 @@ static inline ShaderConvertSelector GetConvertShader(GSTexture::Format src, GSTe
 			switch (dst)
 			{
 				case GSTexture::Format::Color:
-					pxAssert(src_bpp == 32 && dst_bpp == 32);
+					pxAssert(src_bpp == dst_bpp);
 					shader = ShaderConvert::COPY; // bpp is handled by mask
 					break;
 				case GSTexture::Format::DepthColor:
@@ -525,7 +532,7 @@ static inline ShaderConvertSelector GetConvertShader(GSTexture::Format src, GSTe
 			break;
 	}
 
-	return ShaderConvertSelector(shader, mask, dst == GSTexture::Format::DepthStencil);
+	return ShaderConvertSelector(shader, mask, dst == GSTexture::Format::DepthStencil, linear);
 }
 
 static inline ShaderConvertSelector GetConvertShader(const GSTexture* src, const GSTexture* dst, u32 src_bpp, u32 dst_bpp, u8 mask = 0xf)
@@ -756,6 +763,7 @@ struct alignas(16) GSHWDrawConfig
 				u32 pabe           : 1;
 				u32 no_color       : 1; // disables color output entirely (depth only)
 				u32 no_color1      : 1; // disables second color output (when unnecessary)
+				u32 blend_factor_in_alpha : 1; // writes the blend factor to the first output's alpha instead of the second output (no dual-source blend)
 
 				// Others ways to fetch the texture
 				u32 channel : 3;
@@ -1195,6 +1203,7 @@ struct alignas(16) GSHWDrawConfig
 		FEEDBACK,
 		SIMPLE_FB_ONLY,
 		SIMPLE_RGB_ONLY,
+		SPLIT_RGB_ONLY,
 		PASS_THEN_FAIL,
 		NEVER,
 		ABORT_DRAW
@@ -1204,6 +1213,7 @@ struct alignas(16) GSHWDrawConfig
 	{
 		return method == AlphaTestMode::SIMPLE_FB_ONLY ||
 		       method == AlphaTestMode::SIMPLE_RGB_ONLY ||
+		       method == AlphaTestMode::SPLIT_RGB_ONLY ||
 		       method == AlphaTestMode::PASS_THEN_FAIL ||
 		       method == AlphaTestMode::NEVER;
 	}
@@ -1226,18 +1236,17 @@ struct alignas(16) GSHWDrawConfig
 		EarlyResolve = 4
 	};
 
-	GSTexture* rt;        ///< Render target
-	GSTexture* ds;        ///< Depth stencil
-	GSTexture* tex;       ///< Source texture
-	GSTexture* pal;       ///< Palette texture
-	const GSVertex* verts;///< Vertices to draw
-	const u16* indices;   ///< Indices to draw
-	u32 nverts;           ///< Number of vertices
-	u32 nindices;         ///< Number of indices
-	u32 indices_per_prim; ///< Number of indices that make up one primitive
-	const std::vector<size_t>* drawlist;              ///< For reducing barriers on sprites
-	const std::vector<GSVector4i>* drawlist_bbox;     ///< For RT copy when barriers not available.
-	const std::vector<GSVector4i>* drawlist_bbox_tex; ///< Additionally if we need to sample not from the same pixel of the RT.
+	GSTexture* rt;         ///< Render target
+	GSTexture* ds;         ///< Depth stencil
+	GSTexture* tex;        ///< Source texture
+	GSTexture* pal;        ///< Palette texture
+	const GSVertex* verts; ///< Vertices to draw
+	const u16* indices;    ///< Indices to draw
+	u32 nverts;            ///< Number of vertices
+	u32 nindices;          ///< Number of indices
+	u32 indices_per_prim;  ///< Number of indices that make up one primitive
+	const std::vector<size_t>* drawlist;          ///< For reducing barriers on sprites
+	const std::vector<GSVector4i>* drawlist_bbox; ///< For RT copy when barriers not available.
 	GSVector4i scissor; ///< Scissor rect
 	GSVector4i drawarea; ///< Area in the framebuffer which will be modified.
 	GSVector4i samplearea; ///< Area in the texture which will be sampled.
@@ -1378,6 +1387,7 @@ public:
 		bool primitive_id         : 1; ///< Supports primitive ID for use with prim tracking destination alpha algorithm
 		bool texture_barrier      : 1; ///< Supports sampling rt and hopefully texture barrier
 		bool multidraw_fb_copy    : 1; ///< Replacement for texture barrier.
+		bool cheap_rt_feedback_read : 1; ///< A feedback read costs nothing structural — no render-pass break, no tile flush — so the renderer may take one on a draw that did not need it. ⚠️ `!texture_barrier` is NOT a substitute: it is equally true of every driver on the RT-copy feedback workaround, where the read is the most expensive one we have.
 		bool provoking_vertex_last: 1; ///< Supports using the last vertex in a primitive as the value for flat shading.
 		bool point_expand         : 1; ///< Supports point expansion in hardware.
 		bool line_expand          : 1; ///< Supports line expansion in hardware.
@@ -1391,9 +1401,19 @@ public:
 		bool depth_feedback       : 1; ///< Depth feedback loops can be done with DS directly (otherwise need to copy to separate RT).  Implies `feedback_loops`.
 		bool aa1                  : 1; ///< Supports the GS AA1 feature.
 		bool rov                  : 1; ///< Supports rasterizer ordered views for both depth and color.
+		bool color_clip           : 1; ///< ColorClip (R16G16B16A16_UNORM) format is renderable. Required for HW colclip emulation.
+		bool dual_source_blend    : 1; ///< Supports a second fragment output (SRC1) as a hardware blend factor.
+		bool cpu_copy_image       : 1; ///< Driver's texture-copy entry point (glCopyImageSubData) degrades to a CPU pixel copy (mesa util_resource_copy_region — V3D/RPi5). Prefer the draw path where a shader-equivalent exists: the GPU sits idle while the GS thread does the memcpy.
+		bool scissor_bounds_job   : 1; ///< Tile renderer whose job loads and stores the tiles under the union of its draws' scissors (V3D): a draw is scissored to the area it covers.
 		FeatureSupport()
 		{
 			memset(this, 0, sizeof(*this));
+			color_clip = true; // Default true; Vulkan clears this if the format is not a supported RT.
+			// Desktop backends (GL 3.3+, Metal, DX) always support this. GLES and Vulkan override it
+			// after querying the device, because mobile GPUs (notably Mali) may omit dual-source
+			// blending. When absent, GSRendererHW emulates SRC1 blend equations in-shader per-draw
+			// instead of forcing a global high blending-accuracy level. Ported from sashkinbro/EmuCoreX.
+			dual_source_blend = true;
 		}
 		/// Supports feedback loops through either texture barriers or rt copies.
 		bool feedback_loops() const { return texture_barrier || multidraw_fb_copy; }
@@ -1506,6 +1526,13 @@ protected:
 	}
 	void DoStretchRectWithAssertions(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, 
 		ShaderConvertSelector shader, Filter filter);
+
+	/// Serves a StretchRect through CopyRect when the two are equivalent, returning whether it did.
+	/// A stretch is a draw, so it needs a render pass of its own and the pass it interrupted has to
+	/// be restarted afterwards -- two pass boundaries where an image copy costs one.
+	bool TryStretchRectAsCopy(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
+		ShaderConvertSelector shader);
+
 public:
 	GSDevice();
 	virtual ~GSDevice();
@@ -1636,6 +1663,36 @@ public:
 
 	virtual std::unique_ptr<GSDownloadTexture> CreateDownloadTexture(u32 width, u32 height, GSTexture::Format format) = 0;
 
+	// Zero-copy HW render (OpenGL only): blit `tex` into an internally-managed LINEAR dmabuf
+	// (no GPU tiling, so a consumer on another EGLDisplay samples it without UIF-tile artifacts)
+	// every frame, and — when `force_export` or the buffer was just (re)allocated — return a fresh
+	// fd + layout for the frontend to (re)import (*fd = -1 otherwise). Out-params avoid coupling
+	// this common header to the GL backend. Returns false if unsupported (all non-OGL backends).
+	// Blits `tex` into one of a small ring of linear dmabuf buffers. out_slot identifies the
+	// buffer written; *fd is a fresh dup'd fd the first time a slot is handed out (else -1).
+	// *out_fence_fd is a native fence fd tracking the blit for a GPU-side consumer wait
+	// (-1 when unsupported — the device then already did a blocking glFinish instead).
+	virtual bool ExportFrameDMABUF(GSTexture* tex, bool force_export, u32* out_slot, int* fd, u32* stride,
+		u32* offset, u32* fourcc, u64* modifier, int* out_fence_fd)
+	{
+		return false;
+	}
+
+	// Zero-copy shared-context HW render: return the native GL texture id of a GSTexture, so a
+	// frontend GL context sharing this device's context can sample it directly. 0 if unsupported.
+	virtual u32 GetFrameTextureGLID(GSTexture* tex) { return 0; }
+
+	// Zero-copy shared-context HW render: insert a GPU fence after the frame's render and flush it
+	// so a frontend context sharing this device's namespace can glWaitSync on it before sampling —
+	// ordering the read against our write WITHOUT a CPU-blocking glFinish. Returns an opaque GLsync
+	// (the caller owns it / must glDeleteSync), or nullptr if unsupported. OpenGL only.
+	virtual void* CreateFrameFenceShared() { return nullptr; }
+
+	// Finish pending GL commands so a dmabuf consumer on another context/display sees a fully
+	// rendered frame (implicit fencing isn't reliable across displays -> tearing). No-op on
+	// non-OGL backends.
+	virtual void FlushRenderingCommands() {}
+
 	virtual void CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r, u32 destX, u32 destY) = 0;
 
 	// StretchRect - all options
@@ -1677,6 +1734,13 @@ public:
 	virtual void RenderHW(GSHWDrawConfig& config) = 0;
 
 	virtual void ClearSamplerCache() = 0;
+
+	/// Per-pixel colour grade, in place over `rect` of `rt`: each channel goes through the 256-entry RGBA8
+	/// palette `lut`, and the three results are mixed by `mat` (row k = the RGB modulation of channel k's
+	/// result, 128 = 1.0) the way the GS modulates and adds them, saturating at 255. Alpha is kept.
+	/// Backends without it return false. (Ridge Racer V's colour correction, OI_RidgeRacerV.)
+	virtual bool SupportsChannelGrade() const { return false; }
+	virtual bool ChannelGrade(GSTexture* rt, const GSVector4i& rect, const u32* lut, const int mat[3][3]) { return false; }
 
 	void ClearCurrent();
 	void Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, const GSVector2i& fs, const GSRegPMODE& PMODE, const GSRegEXTBUF& EXTBUF, u32 c);

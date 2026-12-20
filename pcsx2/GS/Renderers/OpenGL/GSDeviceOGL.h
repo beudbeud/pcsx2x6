@@ -130,8 +130,17 @@ public:
 		VSSelector vs;
 		u8 pad[3];
 
-		__fi bool operator==(const ProgramSelector& p) const { return BitEqual(*this, p); }
-		__fi bool operator!=(const ProgramSelector& p) const { return !BitEqual(*this, p); }
+		// Compare only the meaningful selector keys, matching ProgramSelectorHash.
+		// A raw BitEqual over the whole struct also compares uninitialized padding
+		// (this struct is alignas(16)/32 bytes with smaller fields), so two equal
+		// selectors with different stack-garbage padding hash the same but compare
+		// unequal — the program cache then never hits, recompiling forever and
+		// leaking GL programs until OOM (seen on ARM64, where the padding varies).
+		__fi bool operator==(const ProgramSelector& p) const
+		{
+			return vs.key == p.vs.key && ps.key_hi == p.ps.key_hi && ps.key_lo == p.ps.key_lo;
+		}
+		__fi bool operator!=(const ProgramSelector& p) const { return !(*this == p); }
 	};
 	static_assert(sizeof(ProgramSelector) == 32, "Program selector is 32 bytes");
 
@@ -149,18 +158,50 @@ private:
 	static constexpr u8 NUM_TIMESTAMP_QUERIES = 5;
 
 	std::unique_ptr<GLContext> m_gl_context;
+	bool m_is_gles = false;
+
+	// glDrawElementsBaseVertex is core in GL 3.2 / GLES 3.2 but NOT in GLES 3.1
+	// (where the core pointer is null and calling it crashes — e.g. V3D on RPi5).
+	// Resolved at device creation to the core entry, or the OES/EXT extension
+	// variant on GLES 3.1, so indexed draws don't dispatch through a null pointer.
+	PFNGLDRAWELEMENTSBASEVERTEXPROC m_draw_elements_base_vertex = nullptr;
+	// The ranged variant, resolved the same way; null where no core/OES/EXT entry exists.
+	PFNGLDRAWRANGEELEMENTSBASEVERTEXPROC m_draw_range_elements_base_vertex = nullptr;
+	// Every index of the draw is in [0, vertex_count) relative to base_vertex: passing that range
+	// keeps the driver from scanning the indices for it (and, on Mali, from caching the scan per
+	// offset for the whole session). Falls back to the unranged call.
+	void DrawElementsInRange(GLenum mode, u32 vertex_count, GLsizei count, const void* indices, GLint base_vertex);
 
 	struct
 	{
 		bool buggy_pbo              : 1; ///< Avoid PBOs and just use glTextureSubImage2D with immediate data
 		bool broken_blend_coherency : 1; ///< Issue on Nvidia GPUs where some blend modes don't seem to be properly coherent, see comment in RenderHW
+		bool upload_overtakes_draws : 1; ///< V3D: a texture upload can land before queued draws that sample the texture have run
 	} m_bugs;
+
+	bool m_copy_bounded = false; ///< A copy of part of a colour texture goes as a scissored blit (V3D).
+	u32 m_flush_epoch = 1; ///< Bumped by FlushBeforeUpload; a texture sampled in the current epoch has unsubmitted readers
 
 	bool m_disable_download_pbo = false;
 
 	GLuint m_fbo = 0; // frame buffer container
 	GLuint m_fbo_read = 0; // frame buffer container only for reading
 	GLuint m_fbo_write = 0;	// frame buffer container only for writing
+
+	// Zero-copy HW render: linear dmabuf the composited RT is blitted into each frame (the texture
+	// itself + bo/fd live in the GLContext). Tracked here to detect a resize -> recreate and to
+	// re-emit the layout to the frontend. (Fields kept flat to avoid pulling GLContext.h here.)
+	static constexpr u32 kDmaBufRing = 2; // == GLContext::kDmaBufRingSize (static_assert in the .cpp)
+	GLuint m_dmabuf_lin_tex[kDmaBufRing] = {};
+	u32 m_dmabuf_lin_w = 0;
+	u32 m_dmabuf_lin_h = 0;
+	int m_dmabuf_fd[kDmaBufRing] = {-1, -1};
+	u32 m_dmabuf_stride[kDmaBufRing] = {};
+	u32 m_dmabuf_offset[kDmaBufRing] = {};
+	u32 m_dmabuf_fourcc[kDmaBufRing] = {};
+	u64 m_dmabuf_modifier[kDmaBufRing] = {};
+	bool m_dmabuf_exported[kDmaBufRing] = {};
+	u32 m_dmabuf_slot = 0;
 
 	std::unique_ptr<GLStreamBuffer> m_texture_upload_buffer;
 
@@ -221,6 +262,11 @@ private:
 		GLProgram primid_ps[4];
 	} m_date;
 
+	// ChannelGrade: the program, its three matrix-row uniforms and the 256x1 palette texture.
+	GLProgram m_channel_grade;
+	int m_channel_grade_row[3] = {-1, -1, -1};
+	GSTexture* m_channel_grade_lut = nullptr;
+
 	struct
 	{
 		GLProgram ps;
@@ -241,6 +287,11 @@ private:
 	GLuint m_ps_ss[1 << 8];
 	GSDepthStencilOGL* m_om_dss[1 << 5] = {};
 	std::unordered_map<ProgramSelector, GLProgram, ProgramSelectorHash> m_programs;
+	// One-entry front cache for SetupPipeline: consecutive draws share a program far
+	// more often than not, and the unordered_map lookup was ~0.5 % of the GS thread on
+	// Jak. Invalidated wherever m_programs is cleared.
+	ProgramSelector m_last_psel = {};
+	GLProgram* m_last_prog = nullptr;
 	GLShaderCache m_shader_cache;
 
 	GLuint m_palette_ss = 0;
@@ -316,6 +367,7 @@ public:
 	__fi u32 GetFBOWrite() const { return m_fbo_write; }
 	__fi GLStreamBuffer* GetTextureUploadBuffer() const { return m_texture_upload_buffer.get(); }
 	void CommitClear(GSTexture* t, bool use_write_fbo);
+	void FlushBeforeUpload(GSTextureOGL* t);
 
 	RenderAPI GetRenderAPI() const override;
 	bool HasSurface() const override;
@@ -349,9 +401,17 @@ public:
 
 	std::unique_ptr<GSDownloadTexture> CreateDownloadTexture(u32 width, u32 height, GSTexture::Format format) override;
 
+	bool ExportFrameDMABUF(GSTexture* tex, bool force_export, u32* out_slot, int* fd, u32* stride, u32* offset,
+		u32* fourcc, u64* modifier, int* out_fence_fd) override;
+	u32 GetFrameTextureGLID(GSTexture* tex) override;
+	void* CreateFrameFenceShared() override;
+	void FlushRenderingCommands() override;
+
 	GSTexture* InitPrimDateTexture(GSTexture* rt, const GSVector4i& area, SetDATM datm);
 
 	void CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r, u32 destX, u32 destY) override;
+	bool SupportsChannelGrade() const override { return m_channel_grade.IsValid(); }
+	bool ChannelGrade(GSTexture* rt, const GSVector4i& rect, const u32* lut, const int mat[3][3]) override;
 
 	void PushDebugGroup(const char* fmt, ...) override;
 	void PopDebugGroup() override;
