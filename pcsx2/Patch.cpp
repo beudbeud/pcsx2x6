@@ -15,6 +15,7 @@
 #include "GameDatabase.h"
 #include "Host.h"
 #include "IopMem.h"
+#include "IopThread/IopBridge.h"
 #include "Memory.h"
 #include "Patch.h"
 #include "R5900.h"
@@ -1121,12 +1122,48 @@ void Patch::ApplyBootPatches()
 	ApplyPatches(s_active_patches, PPT_ON_LOAD_OR_WHEN_ENABLED, ee, iop);
 }
 
-void Patch::ApplyVsyncPatches()
+namespace Patch
+{
+// The vsync patches of one CPU only: the IOP's have to run where IOP memory is owned, which with the IOP
+// thread on is not the EE thread (IopBridge::ApplyVsyncPatches).
+static void ApplyVsyncPatchesFor(patch_cpu_type cpu)
 {
 	EEMemoryInterface ee;
 	IOPMemoryInterface iop;
-	ApplyPatches(s_active_patches, PPT_CONTINUOUSLY, ee, iop);
-	ApplyPatches(s_active_patches, PPT_COMBINED_0_1, ee, iop);
+	ExtendedState state;
+	for (const patch_place_type place : {PPT_CONTINUOUSLY, PPT_COMBINED_0_1})
+	{
+		state = {};
+		for (const PatchCommand* patch : s_active_patches)
+		{
+			if (!patch)
+			{
+				state = {};
+				continue;
+			}
+			if (patch->placetopatch != place || patch->cpu != cpu)
+				continue;
+			ApplyPatch(patch, ee, iop, state);
+		}
+	}
+}
+
+} // namespace Patch
+
+void Patch::ApplyVsyncPatches()
+{
+	ApplyVsyncPatchesEE();
+	IopBridge::ApplyVsyncPatches();
+}
+
+void Patch::ApplyVsyncPatchesEE()
+{
+	ApplyVsyncPatchesFor(CPU_EE);
+}
+
+void Patch::ApplyVsyncPatchesIOP()
+{
+	ApplyVsyncPatchesFor(CPU_IOP);
 }
 
 void Patch::ApplyPatches(

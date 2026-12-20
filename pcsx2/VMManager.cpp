@@ -23,6 +23,7 @@
 #include "ImGui/ImGuiOverlays.h"
 #include "Input/InputManager.h"
 #include "IopBios.h"
+#include "IopThread/IopThreadVm.h"
 #include "MTGS.h"
 #include "MTVU.h"
 #include "PINE.h"
@@ -298,6 +299,8 @@ void VMManager::SetState(VMState state)
 		const bool paused = (state == VMState::Paused);
 		if (paused)
 		{
+			// The IOP stays held for the whole pause, so the debugger and the settings see a still IOP.
+			IopThread::OnVmPaused(true);
 			if (THREAD_VU1)
 				vu1Thread.WaitVU();
 			MTGS::WaitGS(false);
@@ -310,6 +313,8 @@ void VMManager::SetState(VMState state)
 		}
 
 		SPU2::SetOutputPaused(paused);
+		if (!paused)
+			IopThread::OnVmPaused(false);
 		Achievements::OnVMPaused(paused);
 
 		UpdateInhibitScreensaver(!paused && EmuConfig.InhibitScreensaver);
@@ -801,6 +806,9 @@ void VMManager::ApplySettings()
 {
 	Console.WriteLn("Applying settings...");
 
+	// A settings change can reset the recompilers and start or stop the IOP thread.
+	IopThread::VmHold iop_hold;
+
 	// If we're running, ensure the threads are synced.
 	if (GetState() == VMState::Running)
 	{
@@ -824,6 +832,8 @@ void VMManager::ApplyCoreSettings()
 	pxAssertRel(HasValidOrInitializingVM(), "Reloading core settings requires a valid VM.");
 	Console.WriteLn("Applying core settings...");
 
+	IopThread::VmHold iop_hold;
+
 	// If we're running, ensure the threads are synced.
 	if (GetState() == VMState::Running)
 	{
@@ -844,6 +854,24 @@ void VMManager::ApplyCoreSettings()
 		LoadCoreSettings(*Host::GetSettingsInterface());
 		WarnAboutUnsafeSettings();
 		ApplyGameFixes();
+	}
+
+	// DIAGNOSTIC (PCSX2_FORCE_INTERP): run the VU through the interpreter so the
+	// exact VU FP model (VUops/EeFpuModel, step 3) is active — a decisive test of
+	// whether VU numeric accuracy is behind the SC2 inert-AI bug, WITHOUT the
+	// recompiler emitter port (step 4).
+	//   =1 : VU0/VU1 micro interpreter only (EE stays recompiler — faster; covers
+	//        VU1 + VU0-micro, but NOT COP2 macro which stays on the EE rec).
+	//   =2 : also force the EE interpreter, so COP2/VU0-macro runs the exact model
+	//        too (covers everything, but very slow).
+	if (const char* v = std::getenv("PCSX2_FORCE_INTERP"); v && (*v == '1' || *v == '2'))
+	{
+		EmuConfig.Cpu.Recompiler.EnableVU0 = false;
+		EmuConfig.Cpu.Recompiler.EnableVU1 = false;
+		if (*v == '2')
+			EmuConfig.Cpu.Recompiler.EnableEE = false;
+		Console.WriteLnFmt(Color_StrongYellow, "PCSX2_FORCE_INTERP={}: VU interpreter forced (exact VU model{}).",
+			*v, (*v == '2') ? " + EE interpreter, covers COP2 macro, SLOW" : ", covers VU micro");
 	}
 
 	CheckForConfigChanges(old_config);
@@ -1428,27 +1456,69 @@ bool VMManager::AutoDetectSource(const std::string& filename, Error* error)
 					Console.WriteLnFmt(Color_Green, "ACGAME: System {} requested — overclock will be applied", platform);
 
 				// When subdir= is set, basedir points to the subdir (e.g. roms/tekken4/).
-				// Dongle/card files may live elsewhere, so fall back to acgame dir and memcards/.
+				// Dongle/card files may live elsewhere, so fall back to the game dir,
+				// the .acgame's dir, and their memcards/ subdirs (the layouts games
+				// actually ship with). The memcard system only reads from
+				// EmuFolders::MemoryCards, so a source found elsewhere is copied in.
 				std::string acgamedir = Path::ToNativePath(Path::GetDirectory(filename))+FS_OSPATH_SEPARATOR_CHARACTER;
+				const auto findCardSource = [&](const std::string& name) -> std::string {
+					const std::string candidates[] = {
+						Path::Combine(EmuFolders::MemoryCards, name),
+						Path::Combine(basedir, name),
+						Path::Combine(basedir, Path::Combine("memcards", name)),
+						Path::Combine(acgamedir, name),
+						Path::Combine(acgamedir, Path::Combine("memcards", name)),
+					};
+					for (const std::string& c : candidates)
+					{
+						if (FileSystem::FileExists(c.c_str()))
+							return c;
+					}
+					return {};
+				};
 				std::string card;
 				// Slot 1 (mc0:) = dongle (boot modules only, no save data).
-				// Always overwrite — DONGLEMAN corrupts this file at runtime.
+				// Always overwrite — DONGLEMAN corrupts this file at runtime, so a
+				// pristine copy found next to the game refreshes the working file.
 				if ((card = INI.GetStringValue("data", "dongle", fmt::format("{}.ps2", s_serial).c_str())) != "") {
-					std::string src = Path::Combine(EmuFolders::MemoryCards, card);
-					if (!FileSystem::FileExists(src.c_str())) {
+					const std::string src = findCardSource(card);
+					if (src.empty()) {
 						Error::SetStringFmt(error, "requested dongle image does not exist! '{}'", card);
-						Console.ErrorFmt("ACGAME: cannot open a dongle file at location '{}'", src);
+						Console.ErrorFmt("ACGAME: cannot open a dongle file '{}' (searched memcards dir, game dir and their memcards/ subdirs)", card);
+						return false;
+					}
+					const std::string dst = Path::Combine(EmuFolders::MemoryCards, card);
+					if (src != dst && !FileSystem::CopyFilePath(src.c_str(), dst.c_str(), true)) {
+						Error::SetStringFmt(error, "failed to copy dongle image '{}' into the memcards directory", card);
+						Console.ErrorFmt("ACGAME: failed to copy dongle '{}' -> '{}'", src, dst);
 						return false;
 					}
 					Host::SetBaseStringSettingValue("MemoryCards", "Slot1_Filename", card.c_str());
 				}
-				// Slot 2 (mc1:) = save card (e.g. SC2 conquest). Never overwrite existing saves.
-				if ((card = INI.GetStringValue("data", "card", "")) != "") {
-					std::string src = Path::Combine(EmuFolders::MemoryCards, card);
-					if (!FileSystem::FileExists(src.c_str())) {
-						Error::SetStringFmt(error, "requested memcard image does not exist! '{}'", card);
-						Console.ErrorFmt("ACGAME: cannot open a card file at location '{}'", src);
-						return false;
+				// Slot 2 (mc1:) = save card (e.g. SC2 conquest). Never overwrite an
+				// existing working copy (it holds save data); only seed it when absent.
+				card = INI.GetStringValue("data", "card", "");
+				// Soul Calibur II is the one game that reads a card of its own in slot 2, its Conquest card;
+				// without one its opponents' AI goes wrong (ARMSX2 issue #793). An .acgame that names no card
+				// gets the one named after the game, when there is one. It is a raw card, its spare bytes the
+				// game's own checksums, so never a .bin (converted as a card without ECC).
+				if (card.empty() && s_serial == "NM00007" && !findCardSource("NM00007.conquestcard").empty())
+					card = "NM00007.conquestcard";
+				if (!card.empty()) {
+					const std::string dst = Path::Combine(EmuFolders::MemoryCards, card);
+					if (!FileSystem::FileExists(dst.c_str())) {
+						const std::string src = findCardSource(card);
+						// A missing SAVE card is not fatal (unlike a dongle): the
+						// game should boot with a blank card, exactly like a real
+						// cabinet with a fresh conquest card. Point the slot at
+						// the name and let the memcard subsystem auto-create and
+						// format it. Only seed from a source copy when one exists.
+						if (src.empty()) {
+							Console.WarningFmt("ACGAME: save card '{}' not found; starting with a blank card", card);
+						} else if (src != dst && !FileSystem::CopyFilePath(src.c_str(), dst.c_str(), false)) {
+							Error::SetStringFmt(error, "failed to copy memcard image '{}' into the memcards directory", card);
+							return false;
+						}
 					}
 					Host::SetBaseStringSettingValue("MemoryCards", "Slot2_Filename", card.c_str());
 				} else Host::SetBaseStringSettingValue("MemoryCards", "Slot2_Filename", "");
@@ -1458,6 +1528,8 @@ bool VMManager::AutoDetectSource(const std::string& filename, Error* error)
 				EmuConfig.CurrentGameArgs = INI.GetStringValue("data", "args");
 				ACSRAM::filepath = Path::Combine(basedir, INI.GetStringValue("data", "sram", "sram.bin"));
 				ACMnFlash::filepath = Path::Combine(basedir, "mnflash.bin");
+				// What the game writes to a hard drive that is a CHD is kept beside its SRAM (ChdWrites).
+				ACATA::SetWritesFile(Path::Combine(Path::GetDirectory(ACSRAM::filepath), "hdd-writes.bin"));
 				// JVS device mode: an explicit jvsmode= in the .acgame overrides (force/legacy); otherwise it is
 				// derived from the gameid alone (ACJV::ResolveModeFromGameId), so a .acgame needs only its gameid.
 				std::string jvsmode = INI.GetStringValue("data", "jvsmode", "");
@@ -1623,6 +1695,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 
 		UpdateGameSettingsLayer();
 		s_state.store(VMState::Shutdown, std::memory_order_release);
+		IopThread::StopThread();
 		Host::OnVMDestroyed();
 		ApplySettings();
 	};
@@ -1771,6 +1844,9 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	s_use_vsync_for_timing = false;
 
 	s_cpu_implementation_changed = false;
+	// The IOP thread mode is chosen before the recompilers are reset: the EE JIT's dispatcher is
+	// generated for it. The thread itself starts once the devices are open.
+	IopThread::ChooseMode();
 	UpdateCPUImplementations();
 	mmap_ResetBlockTracking();
 	EmuConfig.Cpu.ExtraMemory = true;
@@ -1785,6 +1861,9 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	memBindConditionalHandlers();
 	SysMemory::Reset();
 	cpuReset();
+	// The arcade drive as a freshly started emulator has it: no transfer left half done, every register zero.
+	ACATA::Reset();
+	ACJV::enabled = false;
 
 	Console.WriteLn("Opening GS...");
 	s_gs_open_on_initialize = MTGS::IsOpen();
@@ -1883,10 +1962,19 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	if (EmuConfig.CdvdPrecache)
 		PrecacheCDVDFile();
 
+	// The devices are open and the CPU state is reset: the IOP thread, if the mode has one, takes its
+	// clocks from it.
+	IopThread::SyncThread();
+
 	hwReset();
 
 	Console.WriteLn("VM subsystems initialized in %.2f ms", init_timer.GetTimeMilliseconds());
 	s_state.store(VMState::Paused, std::memory_order_release);
+	// A paused VM holds the IOP for as long as it stays paused (SetState does the same when it enters Paused). This
+	// store bypasses SetState, and the first resume goes through SetState: it calls SPU2::SetOutputPaused(false),
+	// which touches the audio stream the IOP thread started above writes. Found at step 10 by that assert, in the
+	// first BIOS boot of armsx2-sdl in Lockstep (IOP thread design 7.1, row C25).
+	IopThread::OnVmPaused(true);
 	Host::OnVMStarted();
 	FullscreenUI::OnVMStarted();
 	UpdateInhibitScreensaver(EmuConfig.InhibitScreensaver);
@@ -1914,6 +2002,9 @@ void VMManager::Shutdown(bool save_resume_state)
 	s_state.store(VMState::Stopping, std::memory_order_release);
 
 	SetTimerResolutionIncreased(false);
+
+	// Everything below touches the devices the IOP owns; the thread is gone before any of them close.
+	IopThread::VmHold iop_hold;
 
 	// sync everything
 	if (THREAD_VU1)
@@ -1965,6 +2056,7 @@ void VMManager::Shutdown(bool save_resume_state)
 
 	FPControlRegister::SetCurrent(FPControlRegister::GetDefault());
 
+	IopThread::StopThread();
 	Patch::UnloadPatches();
 	R3000A::ioman::reset();
 	vtlb_Shutdown();
@@ -2056,6 +2148,8 @@ void VMManager::Reset()
 	if (!GSDumpReplayer::IsReplayingDump() && Achievements::ResetHardcoreMode(false))
 		ApplySettings();
 
+	IopThread::VmHold iop_hold;
+
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
 	MTGS::WaitGS();
@@ -2069,10 +2163,19 @@ void VMManager::Reset()
 
 	mmap_ResetBlockTracking();
 	memSetExtraMemMode(EmuConfig.Cpu.ExtraMemory);
+	// The reset puts the IOP back in PS2 mode, so a VM that a PS1 game demoted to Off gets its IOP
+	// thread back (design 9.5, 9.6). The mode is chosen before the recompilers are reset, which
+	// generates the EE dispatcher for it.
+	IopThread::ChooseModeForReset();
 	Internal::ClearCPUExecutionCaches();
 	memBindConditionalHandlers();
 	SysMemory::Reset();
 	cpuReset();
+	// The arcade drive as a freshly started emulator has it: no transfer left half done, every register zero.
+	ACATA::Reset();
+	ACJV::enabled = false;
+	IopThread::SyncThread();
+	IopThread::ResyncClocks();
 	hwReset();
 
 	if (g_InputRecording.isActive())
@@ -2197,6 +2300,9 @@ void VMManager::DoSaveState(const char* filename, s32 slot_for_message, bool zip
 		error_callback(TRANSLATE_STR("VMManager", "Cannot save state while replaying a GS dump."));
 		return;
 	}
+
+	// The state reads the IOP's registers, RAM and devices.
+	IopThread::VmHold iop_hold;
 
 	Error error;
 	std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
@@ -2521,7 +2627,13 @@ void VMManager::UpdateTargetSpeed()
 		s_target_speed = target_speed;
 
 		MTGS::UpdateVSyncMode();
-		SPU2::OnTargetSpeedChanged();
+		{
+			// Empties the audio buffer and changes its rate and volume from the producer's side, which is the
+			// IOP thread's (IOP thread design 8.10). Reached from the event test (a frame rate change), so a
+			// hold that never sleeps.
+			IopThread::VmHold iop_hold(IopThread::HoldKind::Emulation);
+			SPU2::OnTargetSpeedChanged();
+		}
 		ResetFrameLimiter();
 	}
 }
@@ -2605,6 +2717,10 @@ void VMManager::FrameAdvance(u32 num_frames /*= 1*/)
 
 bool VMManager::ChangeDisc(CDVD_SourceType source, std::string path)
 {
+	// Reopens the disc backend and writes the CDVD tray state, which the IOP's CDVD code reads
+	// (IOP thread design 8.3).
+	IopThread::VmHold iop_hold;
+
 	const CDVD_SourceType old_type = CDVDsys_GetSourceType();
 	const std::string old_path(CDVDsys_GetFile(old_type));
 
@@ -2955,10 +3071,13 @@ void VMManager::InitializeCPUProviders()
 	CpuMicroVU0.Reserve();
 	CpuMicroVU1.Reserve();
 #else
-	// Despite not having any VU recompilers on ARM64, therefore no MTVU,
-	// we still need the thread alive. Otherwise the read and write positions
-	// of the ring buffer wont match, and various systems in the emulator end up deadlocked.
-	vu1Thread.Open();
+	// ARM64: EE, IOP, and VU recompilers are now ported.
+	// recMicroVU1::Reserve() opens vu1Thread for us, so we no longer open it explicitly.
+	recCpu.Reserve();
+	psxRec.Reserve();
+
+	CpuMicroVU0.Reserve();
+	CpuMicroVU1.Reserve();
 #endif
 
 	VifUnpackSSE_Init();
@@ -2979,10 +3098,12 @@ void VMManager::ShutdownCPUProviders()
 	psxRec.Shutdown();
 	recCpu.Shutdown();
 #else
-	// See the comment in the InitializeCPUProviders for an explaination why we
-	// still need to manage the MTVU thread.
-	if (vu1Thread.IsOpen())
-		vu1Thread.WaitVU();
+	// ARM64: tear down VU + IOP + EE recompilers.
+	CpuMicroVU1.Shutdown();
+	CpuMicroVU0.Shutdown();
+
+	psxRec.Shutdown();
+	recCpu.Shutdown();
 #endif
 }
 
@@ -3004,21 +3125,32 @@ void VMManager::UpdateCPUImplementations()
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
 	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #else
-	Cpu = &intCpu;
-	psxCpu = &psxInt;
+	// ARM64: EE, IOP, and VU recompilers are now functional.
+	Cpu = CHECK_EEREC ? &recCpu : &intCpu;
+	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
 
-	CpuVU0 = &CpuIntVU0;
-	CpuVU1 = &CpuIntVU1;
+	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
+	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 #endif
 }
 
 void VMManager::Internal::ClearCPUExecutionCaches()
 {
+	// Resets the IOP's code cache with the rest, so the IOP must be held or not running.
+	IopThread::AssertHeldOrStopped();
+
 	Cpu->Reset();
 	psxCpu->Reset();
 
 #ifdef _M_X86 // TODO(Stenzek): Remove me once EE/VU/IOP recs are added.
 	// mVU's VU0 needs to be properly initialized for macro mode even if it's not used for micro mode!
+	if (CHECK_EEREC && !EmuConfig.Cpu.Recompiler.EnableVU0)
+		CpuMicroVU0.Reset();
+#else
+	// ARM64: reset EE + IOP rec caches so emit cursors start clean on each VM reset.
+	recCpu.Reset();
+	psxRec.Reset();
+
 	if (CHECK_EEREC && !EmuConfig.Cpu.Recompiler.EnableVU0)
 		CpuMicroVU0.Reset();
 #endif
@@ -3039,6 +3171,7 @@ void VMManager::Execute()
 	if (std::exchange(s_cpu_implementation_changed, false))
 	{
 		// We need to switch the cpus out, and reset the new ones if so.
+		IopThread::VmHold iop_hold;
 		UpdateCPUImplementations();
 		Internal::ClearCPUExecutionCaches();
 		vtlb_ResetFastmem();
@@ -3132,6 +3265,12 @@ const std::string& VMManager::Internal::GetELFOverride()
 	return s_elf_override;
 }
 
+VMState VMManager::Internal::GetStateForEventTest()
+{
+	// Relaxed: the caller adds the acquire as a fence where it relies on the value (_cpuEventTest_Shared).
+	return s_state.load(std::memory_order_relaxed);
+}
+
 bool VMManager::Internal::IsExecutionInterrupted()
 {
 	return s_state.load(std::memory_order_relaxed) != VMState::Running || s_cpu_implementation_changed;
@@ -3158,6 +3297,11 @@ void VMManager::Internal::EntryPointCompilingOnCPUThread()
 {
 	if (s_elf_executed)
 		return;
+
+	// Runs inside the EE JIT's compile of the entry point block, with the IOP thread alive. It applies the
+	// game's settings, writes the boot patches (IOP patch lines write IOP RAM) and resets the recompilers,
+	// the IOP's included, so the IOP is held for all of it (IOP thread design section 7, row C19).
+	IopThread::VmHold iop_hold;
 
 	const bool reset_speed_limiter = (EmuConfig.EnableFastBootFastForward && IsFastBootInProgress());
 
@@ -3271,8 +3415,19 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 
 	Console.WriteLn("Updating CPU configuration...");
 	FPControlRegister::SetCurrent(EmuConfig.Cpu.FPUFPCR);
+
+
+	// The IOP thread mode may have changed, and the EE JIT's dispatcher is generated for the mode in
+	// effect, so it is chosen before the caches are reset below.
+	IopThread::OnCpuConfigChanged();
+
+	// The VU program cache toggle (EnableVUProgramCache) is picked up by the
+	// mVUreset that ClearCPUExecutionCaches triggers below — recording and the
+	// disk cache are re-synced there from the live config, so no explicit sync
+	// is needed here.
 	Internal::ClearCPUExecutionCaches();
 	memBindConditionalHandlers();
+	vif1MtvuChanged(old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread);
 
 	if (EmuConfig.Cpu.Recompiler.EnableFastmem != old_config.Cpu.Recompiler.EnableFastmem)
 		vtlb_ResetFastmem();
@@ -3868,6 +4023,19 @@ static u32 GetProcessorIdForProcessor(const cpuinfo_processor* proc)
 #else
 	return 0;
 #endif
+}
+
+u32 VMManager::Internal::GetPerformanceCoreCount()
+{
+	// ponytail: every host we target (Pi 5) has identical cores, so all of them are performance
+	// cores. ARMSX2 ranks clusters by sysfs cpu_capacity for big.LITTLE phones; add that if one shows up.
+	EnsureCPUInfoInitialized();
+	return cpuinfo_get_processors_count();
+}
+
+std::string VMManager::Internal::GetThreadPlacementDebug()
+{
+	return {};
 }
 
 static void InitializeProcessorList()

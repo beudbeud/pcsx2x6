@@ -187,6 +187,10 @@ enum class SpeedHack
 	InstantVU1,
 	MTVU,
 	EECycleRate,
+	IOPThread,
+	EECycleSkip, // GameDB: the EE cycle skip factor (0-3)
+	VUAot,       // GameDB: EnableVUAot (not a speedhack bit; applied by applyGameFixes)
+	SPU2Thread,  // GameDB: SPU2.ThreadedMixing (same)
 	MaxCount,
 };
 
@@ -494,6 +498,18 @@ enum class GSDepthFeedbackMode : u8
 	DepthAsRT = 3,
 };
 
+// GV-7 GS front/back split. Off = today's single-threaded path with no record
+// round-trip; InlineRecords = build + execute every record on the calling
+// thread (the GV7-0 shape — validation / bisect rung); Lockstep = back thread
+// runs but the front drains after every record; Pipelined = the real thing.
+enum class GSBackThreadMode : u8
+{
+	Off           = 0,
+	InlineRecords = 1,
+	Lockstep      = 2,
+	Pipelined     = 3,
+};
+
 enum class AchievementOverlayPosition : u8
 {
 	TopLeft,
@@ -621,6 +637,9 @@ struct TraceLogFilters
 //
 struct Pcsx2Config
 {
+	// Hosts with less RAM than this keep the smaller GIF path 2/3 buffers.
+	static constexpr u64 LOW_MEMORY_HOST_BYTES = 2ull << 30;
+
 	struct ProfilerOptions
 	{
 		BITFIELD32()
@@ -654,18 +673,33 @@ struct Pcsx2Config
 			vu0Overflow : 1,
 			vu0ExtraOverflow : 1,
 			vu0SignOverflow : 1,
-			vu0Underflow : 1;
+			vu0Underflow : 1,
+			vu0ExactMode : 1; // GameDB vuClampMode 4: mode 3 plus the VU's own arithmetic and status flags (ARMSX2)
 
 		bool
 			vu1Overflow : 1,
 			vu1ExtraOverflow : 1,
 			vu1SignOverflow : 1,
-			vu1Underflow : 1;
+			vu1Underflow : 1,
+			vu1ExactMode : 1; // GameDB vuClampMode 4: mode 3 plus the VU's own arithmetic and status flags (ARMSX2)
 
 		bool
 			fpuOverflow : 1,
 			fpuExtraOverflow : 1,
-			fpuFullMode : 1;
+			fpuFullMode : 1,
+			// EE FPU add/sub guard-bit emulation (single-precision fast path). ON by
+			// default — the PS2-accurate behavior. Opt-OUT via INI for EE-FPU-heavy
+			// titles verified to render fine without it (each ADD.S/SUB.S then costs
+			// one op instead of the guard sequence). Independent of the clamp tiers:
+			// Full mode runs the DOUBLE path, which guards unconditionally regardless.
+			fpuGuardedAddSub : 1,
+			// Persisted microVU program cache (arm64 rec). Read through UseVUProgramCache(), not
+			// directly: the cache is also on whenever EnableVUAot is.
+			EnableVUProgramCache : 1,
+			// vu-aot, the whole-program VU1 compiler (pcsx2/arm64/vuaot/): programs that run often
+			// enough are recompiled above microVU, which stays the fallback at every block boundary.
+			// arm64-only. It turns the VU program cache on (UseVUProgramCache()).
+			EnableVUAot : 1;
 
 		bool
 			EnableEECache : 1;
@@ -674,6 +708,10 @@ struct Pcsx2Config
 		bool
 			PauseOnTLBMiss : 1;
 		BITFIELD_END
+
+		// Whether the on-disk VU program cache runs: EnableVUProgramCache, or EnableVUAot (ARMSX2 binds
+		// vu-aot to the cache, there is no separate switch). Every reader of the cache setting goes through this.
+		bool UseVUProgramCache() const { return EnableVUProgramCache || EnableVUAot; }
 
 		RecompilerOptions();
 		void ApplySanityCheck();
@@ -829,6 +867,7 @@ struct Pcsx2Config
 					UserHacks_EstimateTextureRegion : 1,
 					UserHacks_DrawBuffering : 1,
 					FXAA : 1,
+					GLESReducedPrecision : 1, // GLES (V3D/RPi5): mediump fragment float for speed
 					ShadeBoost : 1,
 					DumpGSData : 1,
 					SaveRT : 1,
@@ -920,6 +959,7 @@ struct Pcsx2Config
 		TriFiltering TriFilter = DEFAULT_TRILINEAR_FILTERING_MODE;
 		s8 OverrideTextureBarriers = -1;
 		GSDepthFeedbackMode DepthFeedbackMode = GSDepthFeedbackMode::Auto;
+		GSBackThreadMode BackThreadMode = GSBackThreadMode::Off;
 
 		u8 CAS_Sharpness = 50;
 		u8 ShadeBoost_Brightness = DEFAULT_SHADEBOOST_BRIGHTNESS;
@@ -1018,6 +1058,9 @@ struct Pcsx2Config
 		u32 StandardVolume = 100;
 		u32 FastForwardVolume = 100;
 		bool OutputMuted = false;
+		// ARMSX2 low-end CPU lever: skip the SPU2 reverb pipeline in MixCore. Off by default.
+		bool LightweightMode = false;
+		bool ThreadedMixing = false; // the mixing worker, see SPU2/spu2thread.h
 
 		AudioBackend Backend = DEFAULT_BACKEND;
 		SPU2SyncMode SyncMode = DEFAULT_SYNC_MODE;
@@ -1153,11 +1196,19 @@ struct Pcsx2Config
 			WaitLoop : 1, // enables constant loop detection and fast-forwarding
 			vuFlagHack : 1, // microVU specific flag hack
 			vuThread : 1, // Enable Threaded VU1
-			vu1Instant : 1; // Enable Instant VU1 (Without MTVU only)
+			vu1Instant : 1, // Enable Instant VU1 (Without MTVU only)
+			// JIT code tests vuThread by its bit position in this word (microVU-arm64.cpp), so the
+			// flags below stay after every older one.
+			iopThread : 1, // Run the IOP on its own thread (IopThread::ResolveMode decides whether it can)
+			iopThreadLockstep : 1; // With iopThread: strict turns with the EE instead of concurrent. Testing only, no UI.
 		BITFIELD_END
 
 		s8 EECycleRate; // EE cycle rate selector (1.0, 1.5, 2.0)
 		u8 EECycleSkip; // EE Cycle skip factor (0, 1, 2, or 3)
+
+		// The IOP thread's lag bound L, in EE cycles. Clamped by IopThread::ClampLag when it is read
+		// from the settings file. An advanced setting: INI only, never in a simple settings view.
+		int iopThreadLag;
 
 		SpeedhackOptions();
 		void LoadSave(SettingsWrapper& conf);
@@ -1393,6 +1444,7 @@ struct Pcsx2Config
 		// TODO - Vaser - where are these settings exposed in the Qt UI?
 		EnableRecordingTools : 1,
 		EnableGameFixes : 1, // enables automatic game fixes
+		EnableGameDBSpeedHacks : 1, // applies the per-game performance profile (GameDB speedHacks); off = the core options stand
 		SaveStateOnShutdown : 1, // default value for saving state on shutdown
 		EnableDiscordPresence : 1, // enables discord rich presence integration
 		UseSavestateSelector : 1,
@@ -1530,14 +1582,26 @@ namespace EmuFolders
 #define REC_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1)
 #define THREAD_VU1 (REC_VU1 && EmuConfig.Speedhacks.vuThread)
 #else
-#define THREAD_VU1 false
-#define REC_VU1 false
+// ARM64: microVU0/1 are ported, so REC_VU1 must track the config like x86 (port
+// of ARMSX2's fix). With the old bring-up stub (REC_VU1=false), GetGSPacketSize
+// takes its !REC_VU1 path and returns the XGKICK packet size with the bit31 EOP
+// flag set — which mVU_XGKICK_ doesn't mask, turning `size - diff` into a ~2GB
+// bogus GIF copy that overflows the path buffer and crashes (seen on SC3 boot).
+// THREAD_VU1 matches ARMSX2 (runtime-gated by the vuThread speedhack): runs VU1
+// microprograms on their own worker thread instead of serialized on the EE —
+// the main CPU-side lever for 3D-heavy scenes (SC3 attract mode: 35 -> ? fps).
+#define REC_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1)
+#define THREAD_VU1 (REC_VU1 && EmuConfig.Speedhacks.vuThread)
 #endif
 #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
 #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
 #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)
 #define CHECK_IOPREC (EmuConfig.Cpu.Recompiler.EnableIOP)
 #define CHECK_FASTMEM (EmuConfig.Cpu.Recompiler.EnableEE && EmuConfig.Cpu.Recompiler.EnableFastmem)
+// If enabled (default), add/sub emulate the PS2 FPU's missing mantissa guard bits
+// on the single-precision fast path. Disable only for EE-heavy titles confirmed
+// not to need it.
+#define CHECK_FPU_GUARDED (EmuConfig.Cpu.Recompiler.fpuGuardedAddSub)
 #define CHECK_EXTRAMEM (memGetExtraMemMode())
 
 //------------ SPECIAL GAME FIXES!!! ---------------
@@ -1559,6 +1623,7 @@ namespace EmuFolders
 #define CHECK_VU_OVERFLOW(vunum) (((vunum) == 0) ? EmuConfig.Cpu.Recompiler.vu0Overflow : EmuConfig.Cpu.Recompiler.vu1Overflow)
 #define CHECK_VU_EXTRA_OVERFLOW(vunum) (((vunum) == 0) ? EmuConfig.Cpu.Recompiler.vu0ExtraOverflow : EmuConfig.Cpu.Recompiler.vu1ExtraOverflow) // If enabled, Operands are clamped before being used in the VU recs
 #define CHECK_VU_SIGN_OVERFLOW(vunum) (((vunum) == 0) ? EmuConfig.Cpu.Recompiler.vu0SignOverflow : EmuConfig.Cpu.Recompiler.vu1SignOverflow)
+#define CHECK_VU_EXACT(vunum) (((vunum) == 0) ? EmuConfig.Cpu.Recompiler.vu0ExactMode : EmuConfig.Cpu.Recompiler.vu1ExactMode) // GameDB vu0/vu1ClampMode 4 (ARMSX2)
 #define CHECK_VU_UNDERFLOW(vunum) (((vunum) == 0) ? EmuConfig.Cpu.Recompiler.vu0Underflow : EmuConfig.Cpu.Recompiler.vu1Underflow)
 
 #define CHECK_FPU_OVERFLOW (EmuConfig.Cpu.Recompiler.fpuOverflow)

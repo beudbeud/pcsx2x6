@@ -14,6 +14,7 @@
 #include "GS.h"
 #include "GS/GS.h"
 #include "Host.h"
+#include "IopThread/IopThreadVm.h"
 #include "MTGS.h"
 #include "MTVU.h"
 #include "Patch.h"
@@ -82,6 +83,9 @@ static void PostLoadPrep()
 	CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, 0);
 
 	UpdateVSyncRate(true);
+
+	// The state brought its own EE cycle counter and IOP slice books.
+	IopThread::ResyncClocks();
 
 	if (VMManager::Internal::HasBootedELF())
 		R5900SymbolImporter.OnElfLoadedInMemory();
@@ -355,6 +359,7 @@ static int SysState_MTGSFreeze(FreezeAction mode, freezeData* fP)
 }
 
 static constexpr SysState_Component SPU2_{ "SPU2", SPU2freeze };
+static constexpr SysState_Component SPU2VoiceBlocks_{ "SPU2 voice blocks", SPU2freezeVoiceBlocks };
 static constexpr SysState_Component GS{ "GS", SysState_MTGSFreeze };
 
 static bool SysState_ComponentFreezeIn(zip_file_t* zf, SysState_Component comp)
@@ -573,6 +578,18 @@ public:
 	uint GetDataSize() const override { return sizeof(ACJV::coin); }
 };
 
+#include "DEV9/ACUART.h"
+class SavestateEntry_ACUART final : public BaseSavestateEntry
+{
+public:
+	~SavestateEntry_ACUART() override = default;
+
+	const char* GetFilename() const override { return "ACUART.bin"; }
+	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeInNew(zf, "ACUART", &ACUART::DoState); }
+	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOutNew(writer, "ACUART", 64, &ACUART::DoState); }
+	bool IsRequired() const override { return false; }
+};
+
 class SavestateEntry_HwRegs final : public MemorySavestateEntry
 {
 public:
@@ -654,6 +671,15 @@ public:
 	bool IsRequired() const override { return true; }
 };
 
+class SavestateEntry_SPU2VoiceBlocks final : public BaseSavestateEntry
+{
+public:
+	const char* GetFilename() const override { return "SPU2VoiceBlocks.bin"; }
+	bool FreezeIn(zip_file_t* zf) const override { return SysState_ComponentFreezeIn(zf, SPU2VoiceBlocks_); }
+	bool FreezeOut(SaveStateBase& writer) const override { return SysState_ComponentFreezeOut(writer, SPU2VoiceBlocks_); }
+	bool IsRequired() const override { return false; }
+};
+
 class SavestateEntry_USB final : public BaseSavestateEntry
 {
 public:
@@ -732,6 +758,7 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_ACRAM),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_ACSRAM),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_JVSSTATE),
+	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_ACUART),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_HwRegs),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_IopHwRegs),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_Scratchpad),
@@ -740,6 +767,7 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_VU0prog),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_VU1prog),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_SPU2),
+	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_SPU2VoiceBlocks), // after SPU2, which wipes the cache
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_USB),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_PAD),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_GS),
@@ -1117,6 +1145,57 @@ bool SaveState_ReadScreenshot(const std::string& filename, u32* out_width, u32* 
 	return SaveState_ReadScreenshot(zf.get(), out_width, out_height, out_pixels);
 }
 
+bool SaveState_ZipToBuffer(std::unique_ptr<ArchiveEntryList> srclist, std::vector<u8>* out_buffer, Error* error)
+{
+	zip_error_t ze = {};
+	zip_source_t* zs = zip_source_buffer_create(nullptr, 0, 0, &ze);
+	zip_t* zf = nullptr;
+	if (zs && !(zf = zip_open_from_source(zs, ZIP_TRUNCATE, &ze)))
+	{
+		Error::SetString(error, fmt::format("Failed to open in-memory zip for save state: {}", zip_error_strerror(&ze)));
+		zip_source_free(zs);
+		return false;
+	}
+
+	zip_source_keep(zs);
+
+	if (!SaveState_AddToZip(zf, srclist.get(), nullptr))
+	{
+		Error::SetString(error, "Failed to add state data to in-memory zip.");
+		zip_discard(zf);
+		zip_source_free(zs);
+		return false;
+	}
+
+	if (zip_close(zf) != 0)
+	{
+		Error::SetString(error, fmt::format("Failed to finalize in-memory zip: {}", zip_strerror(zf)));
+		zip_discard(zf);
+		zip_source_free(zs);
+		return false;
+	}
+
+	bool result = false;
+	if (zip_source_open(zs) == 0)
+	{
+		zip_source_seek(zs, 0, SEEK_END);
+		const zip_int64_t size = zip_source_tell(zs);
+		zip_source_seek(zs, 0, SEEK_SET);
+		if (size > 0)
+		{
+			out_buffer->resize(static_cast<size_t>(size));
+			result = (zip_source_read(zs, out_buffer->data(), out_buffer->size()) == size);
+		}
+		zip_source_close(zs);
+	}
+	zip_source_free(zs);
+
+	if (!result)
+		Error::SetString(error, "Failed to read back in-memory zip data.");
+
+	return result;
+}
+
 static bool CheckVersion(const std::string& filename, zip_t* zf, Error* error)
 {
 	u32 savever;
@@ -1239,6 +1318,10 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 		return false;
 	}
 
+	// Held from before the state starts overwriting anything until after PostLoadPrep has moved the
+	// IOP thread's clocks to the loaded ones.
+	IopThread::VmHold iop_hold;
+
 	PreLoadPrep();
 
 	if (!LoadInternalStructuresState(zf.get(), internal_index, error))
@@ -1268,6 +1351,82 @@ bool SaveState_UnzipFromDisk(const std::string& filename, Error* error)
 	}
 
 	PostLoadPrep();
+	return true;
+}
+
+bool SaveState_UnzipFromBuffer(const u8* data, size_t size, Error* error)
+{
+	zip_error_t ze = {};
+	zip_source_t* zs = zip_source_buffer_create(data, size, 0, &ze);
+	zip_t* zf = nullptr;
+	if (zs && !(zf = zip_open_from_source(zs, ZIP_RDONLY, &ze)))
+	{
+		zip_source_free(zs);
+		zs = nullptr;
+	}
+	if (!zf)
+	{
+		Error::SetString(error, fmt::format("Savestate zip error: {}", zip_error_strerror(&ze)));
+		return false;
+	}
+
+	if (!CheckVersion("<memory>", zf, error))
+	{
+		zip_discard(zf);
+		return false;
+	}
+
+	const s64 internal_index = CheckFileExistsInState(zf, EntryFilename_InternalStructures, true);
+	s64 entryIndices[std::size(SavestateEntries)];
+
+	bool allPresent = (internal_index >= 0);
+	for (u32 i = 0; i < std::size(SavestateEntries); i++)
+	{
+		const bool required = SavestateEntries[i]->IsRequired();
+		entryIndices[i] = CheckFileExistsInState(zf, SavestateEntries[i]->GetFilename(), required);
+		if (entryIndices[i] < 0 && required)
+		{
+			allPresent = false;
+			break;
+		}
+	}
+	if (!allPresent)
+	{
+		Error::SetString(error, "Some required components were not found or are incomplete.");
+		zip_discard(zf);
+		return false;
+	}
+
+	PreLoadPrep();
+
+	if (!LoadInternalStructuresState(zf, internal_index, error))
+	{
+		if (!error->IsValid())
+			Error::SetString(error, "Save state corruption in internal structures.");
+		VMManager::Reset();
+		zip_discard(zf);
+		return false;
+	}
+
+	for (u32 i = 0; i < std::size(SavestateEntries); ++i)
+	{
+		if (entryIndices[i] < 0)
+		{
+			SavestateEntries[i]->FreezeIn(nullptr);
+			continue;
+		}
+		auto zff = zip_fopen_index_managed(zf, entryIndices[i], 0);
+		if (!zff || !SavestateEntries[i]->FreezeIn(zff.get()))
+		{
+			Error::SetString(error, fmt::format("Save state corruption in {}.", SavestateEntries[i]->GetFilename()));
+			VMManager::Reset();
+			zip_discard(zf);
+			return false;
+		}
+	}
+
+	PostLoadPrep();
+	zip_discard(zf);
 	return true;
 }
 

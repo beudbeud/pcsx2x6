@@ -74,7 +74,14 @@ namespace VMManager
 	static constexpr s32 NUM_SAVE_STATE_SLOTS = 10;
 
 	/// The stack size to use for threads running recompilers
+#ifdef ARCH_ARM64
+	// µVU likes recursion, and a level of the ARM64 block compile takes about 2.9 KB of stack:
+	// 2 MB hold some 700 levels, which Garfield, Cabela's or Brothers in Arms pass in their first
+	// seconds (MTVU stack overflow). Address space only: untouched pages are never committed.
+	static constexpr std::size_t EMU_THREAD_STACK_SIZE = 16 * 1024 * 1024;
+#else
 	static constexpr std::size_t EMU_THREAD_STACK_SIZE = 2 * 1024 * 1024; // µVU likes recursion
+#endif
 
 	/// Makes sure that AVX2 is available if we were compiled with it.
 	bool PerformEarlyHardwareChecks(const char** error);
@@ -335,8 +342,21 @@ namespace VMManager
 		/// Returns a list of processors in the system, suitable for pinning for the software renderer.
 		const std::vector<u32>& GetSoftwareRendererProcessorList();
 
+		/// How many processors are performance cores: of at least 0.75 of the fastest one's capacity. 0 when the
+		/// cores cannot be told apart or there is no source for it on this platform (everything but Linux and
+		/// Android). The IOP thread's ResolveMode wants it (design 10.2).
+		u32 GetPerformanceCoreCount();
+
+		/// Diagnostic (OSD): where the EE/VU/GS threads are actually running (current core +
+		/// affinity mask) plus the cpuinfo cluster/frequency topology. Used to see whether the
+		/// worker threads are being scheduled onto slow cores / clamped by a cpuset.
+		std::string GetThreadPlacementDebug();
+
 		const std::string& GetELFOverride();
 		bool IsExecutionInterrupted();
+		/// GetState() without the acquire, for the EE event test, which puts an acquire fence after it where it
+		/// relies on the value (see _cpuEventTest_Shared).
+		VMState GetStateForEventTest();
 		void ELFLoadingOnCPUThread(std::string elf_path);
 		void EntryPointCompilingOnCPUThread();
 		void VSyncOnCPUThread();
